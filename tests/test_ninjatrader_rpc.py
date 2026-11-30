@@ -472,6 +472,8 @@ def test_connect_no_data_is_a_disconnect(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_close_without_client_is_idempotent(tmp_path: Path) -> None:
+    if win32file is None or win32pipe is None:
+        pytest.skip("named-pipe transport requires Windows")
     server = NamedPipeSnapshotServer(
         ACCOUNT, INSTRUMENT, tmp_path, pipe_name=f"daytrader-close-{id(tmp_path)}"
     )

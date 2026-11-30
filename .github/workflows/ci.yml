@@ -20,13 +20,13 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
-      - run: uv sync --frozen
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run pytest
-      - run: uv run python -m daytrader examples/mnq_quotes.jsonl examples/long_bracket.json
       - name: Independent secret scan
         shell: bash
         run: |
           uvx --from detect-secrets==1.5.0 detect-secrets scan --all-files . > detect-secrets-report.json
           uv run python -c "import json; report=json.load(open('detect-secrets-report.json')); count=sum(len(items) for items in report.get('results', {}).values()); print(f'Independent secret-scan findings: {count}'); assert count == 0"
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest
+      - run: uv run python -m daytrader examples/mnq_quotes.jsonl examples/long_bracket.json

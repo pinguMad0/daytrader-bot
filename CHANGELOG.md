@@ -4,7 +4,9 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
-No changes beyond the initial public snapshot.
+### Fixed
+
+- Run the independent secret scan before dependency installation to exclude generated artifacts, and skip the client-free pipe cleanup test correctly on non-Windows platforms.
 
 ## [0.1.0] - 2026-11-29
 
