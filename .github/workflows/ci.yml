@@ -23,7 +23,7 @@ jobs:
       - name: Independent secret scan
         shell: bash
         run: |
-          uvx --from detect-secrets==1.5.0 detect-secrets scan --all-files . > detect-secrets-report.json
+          git ls-files -z | xargs -0 uvx --from detect-secrets==1.5.0 detect-secrets scan --all-files > detect-secrets-report.json
           python -c "import json; report=json.load(open('detect-secrets-report.json')); count=sum(len(items) for items in report.get('results', {}).values()); print(f'Independent secret-scan findings: {count}'); assert count == 0"
       - run: uv sync --frozen
       - run: uv run ruff check .
