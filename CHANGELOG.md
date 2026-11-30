@@ -7,6 +7,7 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 ### Fixed
 
 - Run the independent secret scan before dependency installation to exclude generated artifacts, and skip the client-free pipe cleanup test correctly on non-Windows platforms.
+- Validate the scan report with the setup Python rather than `uv run`, preventing project-environment creation during the scan itself.
 
 ## [0.1.0] - 2026-11-29
 
