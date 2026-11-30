@@ -1,0 +1,8 @@
+{
+  "client_order_id": "demo-long-001",
+  "symbol": "MNQ",
+  "side": "buy",
+  "quantity": 3,
+  "stop_price": "27295.00",
+  "target_price": "27330.00"
+}

@@ -1,0 +1,52 @@
+[project]
+name = "daytrader-bot"
+version = "0.1.0"
+description = "Early-stage event-driven MNQ research and paper-execution infrastructure"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "pinguMad0" }]
+keywords = ["mnq", "futures", "ninjatrader", "paper-trading", "event-driven"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = ["tzdata>=2025.2", "pywin32>=311; platform_system == 'Windows'"]
+
+[project.urls]
+Homepage = "https://github.com/pinguMad0/daytrader-bot"
+Repository = "https://github.com/pinguMad0/daytrader-bot"
+Issues = "https://github.com/pinguMad0/daytrader-bot/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/daytrader"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"

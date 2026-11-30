@@ -1,0 +1,919 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Decimal
+from pathlib import Path
+
+from daytrader.execution import (
+    DECIMAL_QUANTUM,
+    BracketIntent,
+    CommandState,
+    ExecutionEvent,
+    ExecutionOperation,
+    IntentState,
+    OrderCommand,
+    OrderEvent,
+    OrderState,
+    Snapshot,
+    SnapshotResult,
+    canonical_json,
+    payload_hash,
+)
+
+
+class ExecutionStore:
+    """Transactional intent/event store with execution-derived positions."""
+
+    def __init__(self, path: Path | str) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(str(path))
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA journal_mode = WAL")
+        self._connection.execute("PRAGMA synchronous = FULL")
+        self._connection.execute("PRAGMA busy_timeout = 0")
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        with self._connection:
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS intents (
+                    intent_id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS commands (
+                    command_id TEXT PRIMARY KEY,
+                    intent_id TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    run_epoch INTEGER NOT NULL,
+                    created_time TEXT NOT NULL,
+                    receipt_epoch INTEGER,
+                    state TEXT NOT NULL,
+                    FOREIGN KEY (intent_id) REFERENCES intents(intent_id)
+                );
+                CREATE TABLE IF NOT EXISTS orders (
+                    client_order_id TEXT PRIMARY KEY,
+                    intent_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    filled_quantity INTEGER NOT NULL DEFAULT 0,
+                    average_fill_price TEXT,
+                    last_order_time TEXT,
+                    vendor_order_id TEXT,
+                    FOREIGN KEY (intent_id) REFERENCES intents(intent_id)
+                );
+                CREATE TABLE IF NOT EXISTS executions (
+                    account_alias TEXT NOT NULL,
+                    execution_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (account_alias, execution_id)
+                );
+                CREATE TABLE IF NOT EXISTS positions (
+                    account_alias TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    signed_quantity INTEGER NOT NULL,
+                    PRIMARY KEY (account_alias, instrument)
+                );
+                CREATE TABLE IF NOT EXISTS raw_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    stream_sequence INTEGER NOT NULL UNIQUE,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    watermark INTEGER PRIMARY KEY,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS account_observations (
+                    account_alias TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    run_epoch INTEGER NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reasons TEXT NOT NULL,
+                    received_time TEXT NOT NULL,
+                    PRIMARY KEY (account_alias, instrument, session_id, sequence)
+                );
+                CREATE TABLE IF NOT EXISTS metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pause_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    reason TEXT
+                );
+                INSERT OR IGNORE INTO metadata(key, value) VALUES ('last_sequence', '0');
+                INSERT OR IGNORE INTO metadata(key, value) VALUES ('last_snapshot', '-1');
+                INSERT OR IGNORE INTO pause_state(id, reason) VALUES (1, NULL);
+                """
+            )
+
+    def bind_native_stream(self, stream_id: str, account_alias: str, instrument: str) -> None:
+        if not stream_id.strip() or not account_alias or not instrument:
+            raise ValueError("native stream, account, and instrument identities are required")
+        identity = canonical_json(
+            {
+                "stream_id": stream_id,
+                "account_alias": account_alias,
+                "instrument": instrument,
+            }
+        )
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT value FROM metadata WHERE key = 'native_stream'"
+            ).fetchone()
+            if row is not None:
+                if row["value"] != identity:
+                    raise ValueError("native stream identity does not match the execution ledger")
+                return
+            if self.last_sequence() != 0:
+                raise ValueError("cannot bind a native stream over unbound event history")
+            self._connection.execute(
+                "INSERT INTO metadata(key, value) VALUES ('native_stream', ?)", (identity,)
+            )
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def __enter__(self) -> ExecutionStore:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _intent_payload(intent: BracketIntent) -> str:
+        return canonical_json(
+            {
+                "intent_id": intent.intent_id,
+                "config_hash": intent.config_hash,
+                "created_time": intent.created_time,
+                "decision_time": intent.decision_time,
+                "orders": [order.to_dict() for order in intent.orders()],
+            }
+        )
+
+    def record_intent(self, intent: BracketIntent) -> None:
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO intents(intent_id, payload, state) VALUES (?, ?, ?)",
+                (intent.intent_id, self._intent_payload(intent), IntentState.RECORDED.value),
+            )
+            for order in intent.orders():
+                self._connection.execute(
+                    "INSERT INTO orders(client_order_id, intent_id, payload, state) VALUES (?, ?, ?, ?)",
+                    (
+                        order.client_order_id,
+                        intent.intent_id,
+                        canonical_json(order.to_dict()),
+                        OrderState.NOT_SENT.value,
+                    ),
+                )
+
+    def _intent_state(self, intent_id: str) -> IntentState:
+        row = self._connection.execute(
+            "SELECT state FROM intents WHERE intent_id = ?", (intent_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown intent")
+        return IntentState(row["state"])
+
+    def get_intent_state(self, intent_id: str) -> IntentState:
+        return self._intent_state(intent_id)
+
+    def approve_intent(self, intent_id: str) -> None:
+        if self.is_paused():
+            raise RuntimeError("cannot approve intent while execution is paused")
+        with self._connection:
+            if self._intent_state(intent_id) is not IntentState.RECORDED:
+                raise ValueError("only a recorded intent can receive single-use risk approval")
+            self._connection.execute(
+                "UPDATE intents SET state = ? WHERE intent_id = ?",
+                (IntentState.RISK_APPROVED.value, intent_id),
+            )
+
+    def prepare_command(self, command: OrderCommand) -> None:
+        if self.is_paused():
+            raise RuntimeError("cannot prepare command while execution is paused")
+        with self._connection:
+            if self._intent_state(command.intent_id) is not IntentState.RISK_APPROVED:
+                raise ValueError("command requires fresh single-use risk approval")
+            order = self._connection.execute(
+                "SELECT intent_id FROM orders WHERE client_order_id = ?", (command.client_order_id,)
+            ).fetchone()
+            if order is None or order["intent_id"] != command.intent_id:
+                raise ValueError("command order does not belong to its intent")
+            if canonical_json(self._order_payload(command.client_order_id)) != command.payload:
+                raise ValueError("command payload does not match the approved order")
+            self._connection.execute(
+                "INSERT INTO commands(command_id, intent_id, client_order_id, payload_hash, payload, "
+                "run_epoch, created_time, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    command.command_id,
+                    command.intent_id,
+                    command.client_order_id,
+                    command.payload_hash,
+                    command.payload,
+                    command.run_epoch,
+                    command.created_time.isoformat(),
+                    CommandState.PENDING.value,
+                ),
+            )
+            self._connection.execute(
+                "UPDATE intents SET state = ? WHERE intent_id = ?",
+                (IntentState.DISPATCH_PENDING.value, command.intent_id),
+            )
+
+    def mark_dispatching(self, command_id: str) -> None:
+        if self.is_paused():
+            raise RuntimeError("cannot dispatch while execution is paused")
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT intent_id, client_order_id, state FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            if row is None or CommandState(row["state"]) is not CommandState.PENDING:
+                raise ValueError("only a pending command can enter dispatching")
+            self._connection.execute(
+                "UPDATE commands SET state = ? WHERE command_id = ?",
+                (CommandState.DISPATCHING.value, command_id),
+            )
+            self._connection.execute(
+                "UPDATE intents SET state = ? WHERE intent_id = ?",
+                (IntentState.DISPATCHING.value, row["intent_id"]),
+            )
+            self._connection.execute(
+                "UPDATE orders SET state = ? WHERE client_order_id = ?",
+                (OrderState.DISPATCHING.value, row["client_order_id"]),
+            )
+
+    def get_command(self, command_id: str) -> OrderCommand:
+        row = self._connection.execute(
+            "SELECT command_id, intent_id, client_order_id, payload, payload_hash, run_epoch, created_time "
+            "FROM commands WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown command")
+        return OrderCommand(
+            command_id=row["command_id"],
+            intent_id=row["intent_id"],
+            client_order_id=row["client_order_id"],
+            run_epoch=int(row["run_epoch"]),
+            created_time=datetime.fromisoformat(row["created_time"]),
+            payload=row["payload"],
+            payload_hash=row["payload_hash"],
+        )
+
+    def _set_command_state(self, command_id: str, expected: CommandState, state: CommandState) -> None:
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT state FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            if row is None or CommandState(row["state"]) is not expected:
+                raise ValueError("invalid command state transition")
+            self._connection.execute(
+                "UPDATE commands SET state = ? WHERE command_id = ?", (state.value, command_id)
+            )
+
+    def mark_acknowledged(self, command_id: str, receipt_epoch: int) -> None:
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT run_epoch, state FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            if row is None or CommandState(row["state"]) is not CommandState.DISPATCHING:
+                raise ValueError("invalid command state transition")
+            if int(row["run_epoch"]) != receipt_epoch:
+                raise ValueError("receipt run epoch does not match the persisted command")
+            self._connection.execute(
+                "UPDATE commands SET state = ?, receipt_epoch = ? WHERE command_id = ?",
+                (CommandState.ACKNOWLEDGED.value, receipt_epoch, command_id),
+            )
+
+    def mark_unknown(self, command_id: str) -> None:
+        self._set_command_state(command_id, CommandState.DISPATCHING, CommandState.UNKNOWN)
+
+    def resolve_command(self, command_id: str, receipt_epoch: int) -> None:
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT run_epoch, state FROM commands WHERE command_id = ?", (command_id,)
+            ).fetchone()
+            if row is None or CommandState(row["state"]) not in {
+                CommandState.DISPATCHING,
+                CommandState.UNKNOWN,
+            }:
+                raise ValueError("only an uncertain command can be resolved")
+            if int(row["run_epoch"]) != receipt_epoch:
+                raise ValueError("receipt run epoch does not match the persisted command")
+            self._connection.execute(
+                "UPDATE commands SET state = ?, receipt_epoch = ? WHERE command_id = ?",
+                (CommandState.ACKNOWLEDGED.value, receipt_epoch, command_id),
+            )
+
+    def get_command_state(self, command_id: str) -> CommandState:
+        row = self._connection.execute(
+            "SELECT state FROM commands WHERE command_id = ?", (command_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown command")
+        return CommandState(row["state"])
+
+    def pause(self, reason: str) -> None:
+        if not reason.strip():
+            raise ValueError("pause reason is required")
+        with self._connection:
+            self._connection.execute("UPDATE pause_state SET reason = ? WHERE id = 1", (reason,))
+
+    @property
+    def pause_reason(self) -> str | None:
+        row = self._connection.execute("SELECT reason FROM pause_state WHERE id = 1").fetchone()
+        return row["reason"]
+
+    def is_paused(self) -> bool:
+        return self.pause_reason is not None
+
+    def clear_pause(self) -> None:
+        with self._connection:
+            self._connection.execute("UPDATE pause_state SET reason = NULL WHERE id = 1")
+
+    def last_sequence(self) -> int:
+        row = self._connection.execute("SELECT value FROM metadata WHERE key = 'last_sequence'").fetchone()
+        return int(row["value"])
+
+    def _begin_event(self, event_type: str, event_id: str, sequence: int, payload: str) -> bool:
+        digest = payload_hash(payload)
+        existing = self._connection.execute(
+            "SELECT payload_hash FROM raw_events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        if existing is not None:
+            if existing["payload_hash"] != digest:
+                raise ValueError("event ID was reused with different content")
+            return False
+        expected = self.last_sequence() + 1
+        if sequence != expected:
+            raise ValueError(f"event stream gap or reorder: expected {expected}, received {sequence}")
+        self._connection.execute(
+            "INSERT INTO raw_events(event_id, event_type, stream_sequence, payload_hash, payload) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (event_id, event_type, sequence, digest, payload),
+        )
+        self._connection.execute(
+            "UPDATE metadata SET value = ? WHERE key = 'last_sequence'", (str(sequence),)
+        )
+        return True
+
+    def find_order(self, client_order_id: str) -> dict[str, object] | None:
+        row = self._connection.execute(
+            "SELECT payload FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        return json.loads(row["payload"]) if row is not None else None
+
+    def native_order_binding(self, client_order_id: str) -> dict[str, object] | None:
+        rows = self._connection.execute(
+            "SELECT event_type, stream_sequence, payload FROM raw_events "
+            "WHERE event_type IN ('order', 'blocked_order') ORDER BY stream_sequence DESC"
+        ).fetchall()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if row["event_type"] == "order":
+                if payload["client_order_id"] == client_order_id:
+                    return {
+                        "sequence": int(row["stream_sequence"]),
+                        "terms_valid": True,
+                        "vendor_order_id": payload["vendor_order_id"],
+                        "reason": None,
+                    }
+                continue
+            frame = json.loads(payload["payload"])
+            if frame.get("order", {}).get("name") == client_order_id:
+                return {
+                    "sequence": int(row["stream_sequence"]),
+                    "terms_valid": False,
+                    "vendor_order_id": frame["order"].get("order_id") or None,
+                    "reason": payload["block_reason"],
+                }
+        return None
+
+    def _order_payload(self, client_order_id: str) -> dict[str, object]:
+        order = self.find_order(client_order_id)
+        if order is None:
+            raise ValueError("unknown client order ID")
+        return order
+
+    def record_blocked_native_event(
+        self,
+        *,
+        kind: str,
+        event_id: str,
+        sequence: int,
+        payload: str,
+        reason: str,
+    ) -> bool:
+        if kind not in {"order", "execution"} or not event_id or not payload or not reason.strip():
+            raise ValueError("blocked native event kind, identity, payload, and reason are required")
+        canonical = canonical_json(
+            {
+                "event_id": event_id,
+                "sequence": sequence,
+                "kind": kind,
+                "payload": payload,
+                "block_reason": reason,
+            }
+        )
+        try:
+            with self._connection:
+                if not self._begin_event(f"blocked_{kind}", event_id, sequence, canonical):
+                    return False
+                self._connection.execute(
+                    "UPDATE pause_state SET reason = ? WHERE id = 1",
+                    (f"native event blocked: {reason}",),
+                )
+                return True
+        except Exception as exc:
+            self.pause(f"blocked native event rejected: {exc}")
+            raise
+
+    @staticmethod
+    def _order_event_payload(event: OrderEvent) -> str:
+        return canonical_json(
+            {
+                "event_id": event.event_id,
+                "sequence": event.sequence,
+                "client_order_id": event.client_order_id,
+                "state": event.state.value,
+                "order_time": event.order_time,
+                "received_time": event.received_time,
+                "vendor_order_id": event.vendor_order_id,
+            }
+        )
+
+    @staticmethod
+    def _execution_payload(event: ExecutionEvent) -> str:
+        return canonical_json(
+            {
+                "event_id": event.event_id,
+                "sequence": event.sequence,
+                "execution_id": event.execution_id,
+                "account_alias": event.account_alias,
+                "client_order_id": event.client_order_id,
+                "side": event.side.value,
+                "quantity": event.quantity,
+                "price": event.price,
+                "commission": event.commission,
+                "event_time": event.event_time,
+                "received_time": event.received_time,
+                "operation": event.operation.value,
+            }
+        )
+
+    @staticmethod
+    def _execution_identity_payload(event: ExecutionEvent) -> str:
+        return canonical_json(
+            {
+                "execution_id": event.execution_id,
+                "account_alias": event.account_alias,
+                "client_order_id": event.client_order_id,
+                "side": event.side.value,
+                "quantity": event.quantity,
+                "price": event.price,
+                "commission": event.commission,
+                "event_time": event.event_time,
+                "operation": event.operation.value,
+            }
+        )
+
+    @staticmethod
+    def _utc_text(timestamp: datetime) -> str:
+        return timestamp.astimezone(UTC).isoformat()
+
+    @staticmethod
+    def _order_update_allowed(
+        current_state: OrderState,
+        current_time: str | None,
+        new_state: OrderState,
+        new_time: datetime,
+    ) -> bool:
+        if current_time is None:
+            return True
+        current_instant = datetime.fromisoformat(current_time).astimezone(UTC)
+        new_instant = new_time.astimezone(UTC)
+        if new_instant < current_instant:
+            return False
+        if new_instant == current_instant:
+            terminal = {OrderState.FILLED, OrderState.CANCELLED, OrderState.REJECTED}
+            if current_state in terminal and new_state not in terminal:
+                return False
+        if current_state is OrderState.FILLED and new_state is OrderState.REJECTED:
+            return False
+        if current_state in {OrderState.FILLED, OrderState.CANCELLED, OrderState.REJECTED}:
+            return new_state in {OrderState.FILLED, OrderState.CANCELLED, OrderState.REJECTED}
+        return True
+
+    def _update_order_state(
+        self,
+        client_order_id: str,
+        state: OrderState,
+        order_time: datetime,
+        vendor_order_id: str | None,
+    ) -> None:
+        row = self._connection.execute(
+            "SELECT state, last_order_time FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("order event references an unknown client order")
+        if not self._order_update_allowed(
+            OrderState(row["state"]), row["last_order_time"], state, order_time
+        ):
+            return
+        self._connection.execute(
+            "UPDATE orders SET state = ?, last_order_time = ?, "
+            "vendor_order_id = COALESCE(?, vendor_order_id) WHERE client_order_id = ?",
+            (state.value, self._utc_text(order_time), vendor_order_id, client_order_id),
+        )
+
+    def apply_order_event(self, event: OrderEvent) -> bool:
+        payload = self._order_event_payload(event)
+        try:
+            with self._connection:
+                if not self._begin_event("order", event.event_id, event.sequence, payload):
+                    return False
+                current = self.get_order_projection(event.client_order_id)
+                if current["state"] is OrderState.FILLED and event.state is OrderState.REJECTED:
+                    self.pause("terminal conflict: executed order later became rejected")
+                    return False
+                if event.state in {OrderState.PARTIALLY_FILLED, OrderState.FILLED}:
+                    filled = current["filled_quantity"]
+                    if filled == 0:
+                        self.pause("fill status arrived without execution evidence")
+                        return False
+                    ordered = self._order_payload(event.client_order_id)
+                    if event.state is OrderState.FILLED and filled < int(ordered["quantity"]):
+                        self.pause("fill event state is inconsistent with its execution quantity")
+                        return False
+                    if event.state is OrderState.PARTIALLY_FILLED and filled >= int(ordered["quantity"]):
+                        self.pause("partial event state is inconsistent with its execution quantity")
+                        return False
+                self._update_order_state(
+                    event.client_order_id, event.state, event.order_time, event.vendor_order_id
+                )
+                return True
+        except Exception as exc:
+            self.pause(f"order event rejected: {exc}")
+            raise
+
+    def apply_execution(self, event: ExecutionEvent) -> bool:
+        payload = self._execution_payload(event)
+        identity_payload = self._execution_identity_payload(event)
+        try:
+            with self._connection:
+                if not self._begin_event("execution", event.event_id, event.sequence, payload):
+                    return False
+                order = self._order_payload(event.client_order_id)
+                if order["account_alias"] != event.account_alias:
+                    self.pause("execution account does not match its order")
+                    return False
+                if order["side"] != event.side.value:
+                    self.pause("execution side does not match its approved order")
+                    return False
+                if event.operation is not ExecutionOperation.NEW:
+                    self.pause("unsupported execution amendment/removal")
+                    return False
+                existing = self._connection.execute(
+                    "SELECT payload FROM executions WHERE account_alias = ? AND execution_id = ?",
+                    (event.account_alias, event.execution_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload"] != identity_payload:
+                        self.pause("execution ID reused with different content")
+                        return False
+                    return True
+                self._connection.execute(
+                    "INSERT INTO executions(account_alias, execution_id, payload) VALUES (?, ?, ?)",
+                    (event.account_alias, event.execution_id, identity_payload),
+                )
+                row = self._connection.execute(
+                    "SELECT filled_quantity, average_fill_price, state, last_order_time FROM orders "
+                    "WHERE client_order_id = ?",
+                    (event.client_order_id,),
+                ).fetchone()
+                previous_quantity = int(row["filled_quantity"])
+                new_quantity = previous_quantity + event.quantity
+                previous_average = (
+                    Decimal(row["average_fill_price"])
+                    if row["average_fill_price"] is not None
+                    else Decimal("0")
+                )
+                average = (
+                    (previous_average * previous_quantity + event.price * event.quantity) / new_quantity
+                ).quantize(DECIMAL_QUANTUM, rounding=ROUND_HALF_EVEN)
+                current_state = OrderState(row["state"])
+                state = (
+                    current_state
+                    if current_state in {OrderState.CANCELLED, OrderState.REJECTED}
+                    else OrderState.FILLED
+                    if new_quantity >= int(order["quantity"])
+                    else OrderState.PARTIALLY_FILLED
+                )
+                last_order_time = row["last_order_time"]
+                if last_order_time is None or event.event_time.astimezone(UTC) > datetime.fromisoformat(
+                    last_order_time
+                ).astimezone(UTC):
+                    last_order_time = self._utc_text(event.event_time)
+                self._connection.execute(
+                    "UPDATE orders SET filled_quantity = ?, average_fill_price = ?, state = ?, "
+                    "last_order_time = ? WHERE client_order_id = ?",
+                    (new_quantity, str(average), state.value, last_order_time, event.client_order_id),
+                )
+                signed_delta = event.quantity * event.side.direction
+                self._connection.execute(
+                    "INSERT INTO positions(account_alias, instrument, signed_quantity) VALUES (?, ?, ?) "
+                    "ON CONFLICT(account_alias, instrument) DO UPDATE SET "
+                    "signed_quantity = positions.signed_quantity + ?",
+                    (event.account_alias, order["instrument"], signed_delta, signed_delta),
+                )
+                if new_quantity > int(order["quantity"]):
+                    self.pause("overfill recorded from authoritative executions")
+                return True
+        except Exception as exc:
+            self.pause(f"execution rejected: {exc}")
+            raise
+
+    def get_position(self, account_alias: str, instrument: str) -> int:
+        row = self._connection.execute(
+            "SELECT signed_quantity FROM positions WHERE account_alias = ? AND instrument = ?",
+            (account_alias, instrument),
+        ).fetchone()
+        return int(row["signed_quantity"]) if row is not None else 0
+
+    def get_order_projection(self, client_order_id: str) -> dict[str, object]:
+        row = self._connection.execute(
+            "SELECT state, filled_quantity, average_fill_price FROM orders WHERE client_order_id = ?",
+            (client_order_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown client order ID")
+        return {
+            "state": OrderState(row["state"]),
+            "filled_quantity": int(row["filled_quantity"]),
+            "average_fill_price": (
+                Decimal(row["average_fill_price"]) if row["average_fill_price"] is not None else None
+            ),
+        }
+
+    def apply_snapshot(self, snapshot: Snapshot) -> SnapshotResult:
+        payload = canonical_json(
+            {
+                "watermark": snapshot.watermark,
+                "account_alias": snapshot.account_alias,
+                "instrument": snapshot.instrument,
+                "signed_position": snapshot.signed_position,
+                "orders": [
+                    {
+                        "client_order_id": order.client_order_id,
+                        "state": order.state.value,
+                        "filled_quantity": order.filled_quantity,
+                        "average_fill_price": order.average_fill_price,
+                        "order_time": self._utc_text(order.order_time),
+                    }
+                    for order in snapshot.orders
+                ],
+            }
+        )
+        digest = payload_hash(payload)
+        try:
+            with self._connection:
+                previous_snapshot = int(
+                    self._connection.execute(
+                        "SELECT value FROM metadata WHERE key = 'last_snapshot'"
+                    ).fetchone()["value"]
+                )
+                existing = self._connection.execute(
+                    "SELECT payload_hash FROM snapshots WHERE watermark = ?", (snapshot.watermark,)
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload_hash"] != digest:
+                        raise ValueError("snapshot watermark reused with different content")
+                    if snapshot.watermark == self.last_sequence():
+                        return SnapshotResult.DUPLICATE_CLEAN
+                    return SnapshotResult.STALE
+                if snapshot.watermark <= previous_snapshot or snapshot.watermark < self.last_sequence():
+                    return SnapshotResult.STALE
+                if snapshot.watermark > self.last_sequence():
+                    self.pause("snapshot watermark exceeds processed event history")
+                    return SnapshotResult.REJECTED
+                position = self.get_position(snapshot.account_alias, snapshot.instrument)
+                if position != snapshot.signed_position:
+                    self.pause(
+                        f"snapshot position mismatch: local={position}, vendor={snapshot.signed_position}"
+                    )
+                    return SnapshotResult.REJECTED
+
+                allowed_orders = []
+                for order in snapshot.orders:
+                    current = self.get_order_projection(order.client_order_id)
+                    if current["state"] is OrderState.FILLED and order.state is OrderState.REJECTED:
+                        self.pause("snapshot terminal conflict: executed order later became rejected")
+                        return SnapshotResult.REJECTED
+                    if current["filled_quantity"] != order.filled_quantity:
+                        self.pause("snapshot filled quantity does not match execution projection")
+                        return SnapshotResult.REJECTED
+                    if order.state in {OrderState.PARTIALLY_FILLED, OrderState.FILLED}:
+                        if order.filled_quantity == 0:
+                            self.pause("snapshot fill status lacks execution evidence")
+                            return SnapshotResult.REJECTED
+                        ordered = self._order_payload(order.client_order_id)
+                        if order.state is OrderState.FILLED and order.filled_quantity < int(
+                            ordered["quantity"]
+                        ):
+                            self.pause("snapshot filled state is inconsistent with its quantity")
+                            return SnapshotResult.REJECTED
+                        if order.state is OrderState.PARTIALLY_FILLED and order.filled_quantity >= int(
+                            ordered["quantity"]
+                        ):
+                            self.pause("snapshot partial state is inconsistent with its quantity")
+                            return SnapshotResult.REJECTED
+                    current_average = current["average_fill_price"]
+                    if (current_average is None) != (order.average_fill_price is None):
+                        self.pause("snapshot average fill price does not match execution projection")
+                        return SnapshotResult.REJECTED
+                    if current_average is not None and order.average_fill_price is not None:
+                        expected = current_average.quantize(DECIMAL_QUANTUM, rounding=ROUND_HALF_EVEN)
+                        actual = order.average_fill_price.quantize(DECIMAL_QUANTUM, rounding=ROUND_HALF_EVEN)
+                        if expected != actual:
+                            self.pause("snapshot average fill price does not match execution projection")
+                            return SnapshotResult.REJECTED
+                    row = self._connection.execute(
+                        "SELECT state, last_order_time FROM orders WHERE client_order_id = ?",
+                        (order.client_order_id,),
+                    ).fetchone()
+                    if self._order_update_allowed(
+                        OrderState(row["state"]), row["last_order_time"], order.state, order.order_time
+                    ):
+                        allowed_orders.append(order)
+
+                for order in allowed_orders:
+                    self._update_order_state(order.client_order_id, order.state, order.order_time, None)
+                self._connection.execute(
+                    "INSERT INTO snapshots(watermark, payload_hash, payload) VALUES (?, ?, ?)",
+                    (snapshot.watermark, digest, payload),
+                )
+                self._connection.execute(
+                    "UPDATE metadata SET value = ? WHERE key = 'last_snapshot'", (str(snapshot.watermark),)
+                )
+                return SnapshotResult.APPLIED
+        except Exception as exc:
+            self.pause(f"snapshot rejected: {exc}")
+            raise
+
+    def record_account_observation(
+        self,
+        *,
+        account_alias: str,
+        instrument: str,
+        session_id: str,
+        run_epoch: int,
+        sequence: int,
+        payload: str,
+        status: str,
+        reasons: tuple[str, ...],
+        received_time: datetime,
+    ) -> None:
+        if not account_alias or not instrument or not session_id or not payload:
+            raise ValueError("account observation identities and payload are required")
+        if run_epoch <= 0 or sequence <= 0:
+            raise ValueError("account observation epoch and sequence must be positive")
+        if status not in {"clean", "mismatch"}:
+            raise ValueError("unsupported account observation status")
+        if status == "mismatch" and not reasons:
+            raise ValueError("account observation mismatch requires reasons")
+        if any(not reason for reason in reasons):
+            raise ValueError("account observation reasons must be non-empty")
+        if received_time.tzinfo is None or received_time.utcoffset() is None:
+            raise ValueError("account observation time must be timezone-aware")
+        digest = payload_hash(canonical_json({"payload": payload, "status": status, "reasons": reasons}))
+        try:
+            with self._connection:
+                existing = self._connection.execute(
+                    "SELECT payload_hash FROM account_observations "
+                    "WHERE account_alias = ? AND instrument = ? AND session_id = ? AND sequence = ?",
+                    (account_alias, instrument, session_id, sequence),
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload_hash"] != digest:
+                        raise ValueError("account observation identity was reused with different content")
+                    if status == "mismatch":
+                        self._connection.execute(
+                            "UPDATE pause_state SET reason = ? WHERE id = 1",
+                            ("account reconciliation: " + ", ".join(reasons),),
+                        )
+                    return
+                self._connection.execute(
+                    "INSERT INTO account_observations(account_alias, instrument, session_id, sequence, "
+                    "run_epoch, payload_hash, payload, status, reasons, received_time) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        account_alias,
+                        instrument,
+                        session_id,
+                        sequence,
+                        run_epoch,
+                        digest,
+                        payload,
+                        status,
+                        canonical_json(reasons),
+                        self._utc_text(received_time),
+                    ),
+                )
+                if status == "mismatch":
+                    self._connection.execute(
+                        "UPDATE pause_state SET reason = ? WHERE id = 1",
+                        ("account reconciliation: " + ", ".join(reasons),),
+                    )
+        except Exception as exc:
+            self.pause(f"account observation rejected: {exc}")
+            raise
+
+    def replay_events(self) -> list[tuple[str, str]]:
+        rows = self._connection.execute(
+            "SELECT event_type, payload FROM raw_events ORDER BY stream_sequence"
+        ).fetchall()
+        return [(row["event_type"], row["payload"]) for row in rows]
+
+    def snapshot_history(self) -> list[str]:
+        rows = self._connection.execute("SELECT payload FROM snapshots ORDER BY watermark").fetchall()
+        return [row["payload"] for row in rows]
+
+    def last_snapshot(self) -> int:
+        row = self._connection.execute("SELECT value FROM metadata WHERE key = 'last_snapshot'").fetchone()
+        return int(row["value"])
+
+    def canonical_state(self) -> dict[str, object]:
+        return {
+            "intents": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT intent_id, payload, state FROM intents ORDER BY intent_id"
+                )
+            ],
+            "commands": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT command_id, intent_id, client_order_id, payload_hash, payload, run_epoch, "
+                    "created_time, receipt_epoch, state FROM commands ORDER BY command_id"
+                )
+            ],
+            "orders": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT client_order_id, intent_id, payload, state, filled_quantity, average_fill_price, "
+                    "last_order_time, vendor_order_id FROM orders ORDER BY client_order_id"
+                )
+            ],
+            "executions": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT account_alias, execution_id, payload FROM executions "
+                    "ORDER BY account_alias, execution_id"
+                )
+            ],
+            "raw_events": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT event_id, event_type, stream_sequence, payload_hash, payload FROM raw_events "
+                    "ORDER BY stream_sequence"
+                )
+            ],
+            "snapshots": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT watermark, payload_hash, payload FROM snapshots ORDER BY watermark"
+                )
+            ],
+            "account_observations": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT * FROM account_observations "
+                    "ORDER BY account_alias, instrument, session_id, sequence"
+                )
+            ],
+            "positions": [
+                dict(row)
+                for row in self._connection.execute(
+                    "SELECT * FROM positions ORDER BY account_alias, instrument"
+                )
+            ],
+            "last_sequence": self.last_sequence(),
+            "last_snapshot": self.last_snapshot(),
+            "pause_reason": self.pause_reason,
+        }

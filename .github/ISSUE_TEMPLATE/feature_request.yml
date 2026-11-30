@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a focused improvement for design review
+title: "feat(scope): "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the smallest useful behavior and any alternatives considered
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification approach
+      description: Which deterministic tests would demonstrate correctness?
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Boundary review
+      options:
+        - label: This proposal does not assume live order routing, profitability, or production readiness
+          required: true
+        - label: Security, privacy, and failure behavior have been considered
+          required: true

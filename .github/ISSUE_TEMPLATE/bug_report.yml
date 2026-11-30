@@ -1,0 +1,43 @@
+name: Bug report
+description: Report reproducible incorrect behavior without private information
+title: "fix(scope): "
+labels: [bug]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Current behavior
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal commands, synthetic inputs, and steps. Do not include private account or runtime data.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Public tag or full commit hash
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, and NinjaTrader version only if relevant
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Relevant errors with account aliases, personal paths, credentials, and runtime identifiers removed
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: This report contains no credentials, private aliases, personal paths, or unredacted runtime data
+          required: true
