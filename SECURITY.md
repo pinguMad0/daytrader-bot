@@ -2,7 +2,7 @@
 
 ## Development status
 
-This project is **v0.1.0 / pre-alpha work in progress**. It is incomplete research and execution infrastructure, not a production trading system. APIs, file formats, safeguards, and behavior may change substantially.
+This project is **v0.1.1 / pre-alpha work in progress**. It is incomplete research and execution infrastructure, not a production trading system. APIs, file formats, safeguards, and behavior may change substantially.
 
 Only the latest public `main` branch and the most recent tagged release are reviewed. Older pre-release snapshots are not maintained.
 

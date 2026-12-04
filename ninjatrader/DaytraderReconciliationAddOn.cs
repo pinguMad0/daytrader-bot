@@ -33,6 +33,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         private System.Threading.Timer snapshotTimer;
         private string pipeName;
         private string instrumentFullName;
+        private string vendorInstrumentFullName;
         private string sessionId;
         private int runEpoch;
         private int sequence;
@@ -103,6 +104,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             accountName = AccountName;
             instrumentFullName = InstrumentFullName;
+            vendorInstrumentFullName = instrumentFullName;
             configuredPipeName = PipeName;
             configuredSnapshotMilliseconds = SnapshotMilliseconds;
             string addOnDirectory = Path.Combine(
@@ -119,6 +121,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     accountName = JsonStringField(config, "account");
                 if (JsonStringField(config, "instrument") != null)
                     instrumentFullName = JsonStringField(config, "instrument");
+                vendorInstrumentFullName = instrumentFullName;
+                if (JsonStringField(config, "vendor_instrument") != null)
+                    vendorInstrumentFullName = JsonStringField(config, "vendor_instrument");
                 if (JsonStringField(config, "pipe_name") != null)
                     configuredPipeName = JsonStringField(config, "pipe_name");
                 int configuredInterval = JsonIntField(config, "snapshot_milliseconds");
@@ -130,9 +135,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Print("DaytraderReconciliationAddOn: account is required in the local JSON configuration.");
                 return;
             }
-            if (string.IsNullOrWhiteSpace(configuredPipeName) || string.IsNullOrWhiteSpace(instrumentFullName))
+            if (string.IsNullOrWhiteSpace(configuredPipeName)
+                || string.IsNullOrWhiteSpace(instrumentFullName)
+                || string.IsNullOrWhiteSpace(vendorInstrumentFullName))
             {
-                Print("DaytraderReconciliationAddOn: PipeName and InstrumentFullName are required.");
+                Print("DaytraderReconciliationAddOn: PipeName, InstrumentFullName, and vendor instrument are required.");
                 return;
             }
 
@@ -170,6 +177,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             account.OrderUpdate += OnOrderUpdate;
             account.ExecutionUpdate += OnExecutionUpdate;
             account.PositionUpdate += OnPositionUpdate;
+            Print("DaytraderReconciliationAddOn: native account subscriptions attached.");
             snapshotTimer = new System.Threading.Timer(SendSnapshotSafely, null, 250, configuredSnapshotMilliseconds);
             Print("DaytraderReconciliationAddOn: initialized; waiting for local listener.");
         }
@@ -197,12 +205,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (timerToDispose != null)
             {
-                using (ManualResetEvent timerStopped = new ManualResetEvent(false))
-                {
-                    timerToDispose.Dispose(timerStopped);
-                    if (!timerStopped.WaitOne(2000))
-                        Print("DaytraderReconciliationAddOn: timed out waiting for snapshot callback cleanup.");
-                }
+                timerToDispose.Dispose();
+                System.Diagnostics.Stopwatch cleanupWatch = System.Diagnostics.Stopwatch.StartNew();
+                while (Volatile.Read(ref callbackActive) != 0 && cleanupWatch.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(10);
+                if (Volatile.Read(ref callbackActive) != 0)
+                    Print("DaytraderReconciliationAddOn: timed out waiting for snapshot callback cleanup.");
             }
             lock (eventSync)
             {
@@ -235,15 +243,21 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void OnOrderUpdate(object sender, OrderEventArgs e)
         {
+            Print("DaytraderReconciliationAddOn: order callback received.");
             try
             {
                 if (e == null || e.Order == null)
                     throw new InvalidOperationException("order update did not include an order");
-                if (e.Order.Instrument.FullName != instrumentFullName)
+                if (e.Order.Instrument.FullName != vendorInstrumentFullName)
+                {
+                    Print("DaytraderReconciliationAddOn: order callback ignored; expected vendor instrument "
+                        + vendorInstrumentFullName + " but received " + e.Order.Instrument.FullName + ".");
                     return;
+                }
                 StringBuilder order = new StringBuilder();
                 AppendOrderUpdate(order, e);
                 AppendNativeEvent("order_event", "order", order.ToString());
+                Print("DaytraderReconciliationAddOn: order event persisted.");
             }
             catch (Exception ex)
             {
@@ -259,7 +273,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (e == null || e.Execution == null)
                     throw new InvalidOperationException("execution update did not include an execution");
-                if (e.Execution.Instrument.FullName != instrumentFullName)
+                if (e.Execution.Instrument.FullName != vendorInstrumentFullName)
                     return;
                 StringBuilder execution = new StringBuilder();
                 AppendExecutionUpdate(execution, e);
@@ -275,7 +289,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void OnPositionUpdate(object sender, PositionEventArgs e)
         {
-            if (e == null || e.Position == null || e.Position.Instrument.FullName != instrumentFullName)
+            if (e == null || e.Position == null || e.Position.Instrument.FullName != vendorInstrumentFullName)
                 return;
             SendSnapshotSafely(null);
         }
@@ -459,7 +473,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     foreach (Position position in account.Positions)
                     {
-                        if (position.Instrument.FullName != instrumentFullName)
+                        if (position.Instrument.FullName != vendorInstrumentFullName)
                             continue;
                         if (position.MarketPosition == MarketPosition.Long)
                             signedPosition += position.Quantity;
@@ -485,7 +499,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     foreach (Order order in account.Orders)
                     {
-                        if (order.Instrument.FullName != instrumentFullName)
+                        if (order.Instrument.FullName != vendorInstrumentFullName)
                         {
                             foreignOrderCount++;
                             continue;
@@ -505,7 +519,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     foreach (Execution execution in account.Executions)
                     {
-                        if (execution.Instrument.FullName != instrumentFullName)
+                        if (execution.Instrument.FullName != vendorInstrumentFullName)
                         {
                             foreignExecutionCount++;
                             continue;

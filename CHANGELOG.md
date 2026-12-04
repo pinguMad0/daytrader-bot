@@ -4,8 +4,17 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
+### Added
+
+- Add optional `vendor_instrument` reconciliation configuration so canonical journal/reconciliation identities can differ from NinjaTrader's native `Instrument.FullName`; omitting it retains the canonical-identity fallback.
+- Add read-only AddOn diagnostics for native account subscription attachment, order callback receipt, instrument mismatches, and event persistence.
+
 ### Fixed
 
+- Replace wait-handle timer disposal with handle-free disposal and a bounded callback drain, avoiding the prior `SafeHandle` teardown crash during NinjaScript compilation/reload.
+- Filter native orders, executions, and positions by the configured vendor instrument while preserving the canonical instrument in journals and reconciliation.
 - Run the independent secret scan before dependency installation to exclude generated artifacts, and skip the client-free pipe cleanup test correctly on non-Windows platforms.
 - Validate the scan report with the setup Python rather than `uv run`, preventing project-environment creation during the scan itself.
 - Restrict secret scanning to `git ls-files` so checkout metadata and generated artifacts cannot produce false findings.

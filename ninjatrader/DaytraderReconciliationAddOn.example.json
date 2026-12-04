@@ -1,6 +1,7 @@
 {
   "account": "YOUR_SIM_ACCOUNT",
   "instrument": "MNQ DEC26",
+  "vendor_instrument": "MNQ 12-26",
   "pipe_name": "daytrader-reconcile",
   "snapshot_milliseconds": 1000
 }

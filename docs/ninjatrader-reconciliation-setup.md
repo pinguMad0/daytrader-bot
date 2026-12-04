@@ -21,7 +21,8 @@ Use a dedicated simulation account and an exact futures expiry such as `MNQ DEC2
 5. Copy `DaytraderReconciliationAddOn.example.json` into your local NinjaTrader `bin/Custom/AddOns` directory as `DaytraderReconciliationAddOn.json`.
 6. Edit only that local copy:
    - `account`: exact dedicated simulation alias
-   - `instrument`: exact futures instrument
+   - `instrument`: canonical project identity used by the listener and journals, such as `MNQ DEC26`
+   - `vendor_instrument`: NinjaTrader's exact native `Instrument.FullName`, such as `MNQ 12-26`; native orders, executions, and positions are filtered by this value, and it defaults to `instrument` when omitted
    - `pipe_name`: `daytrader-reconcile`
    - `snapshot_milliseconds`: `1000`
 
