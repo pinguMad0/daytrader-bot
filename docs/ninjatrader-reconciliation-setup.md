@@ -60,6 +60,8 @@ A snapshot cannot advance beyond processed native event history. Stale snapshots
 
 Blank, unknown, foreign, duplicate, or terms-mismatched activity is committed as blocked evidence without changing owned projections. The full unfiltered account snapshot still undergoes audit and can produce `foreign_order`, `foreign_execution`, ownership, terms, position, feed, or reset mismatch reasons.
 
+Optional native ATM templates persist fill-aligned exit terms and bind one shared OCO only after a terms-valid filled entry. Premature children, unbound child executions, and conflicting sibling OCO values fail closed. Synthetic lifecycle coverage does not prove installed-NinjaTrader ATM behavior.
+
 A clean initial observation can release only the initial account-first pending gate. Disconnect, mismatch, protocol-failure, and other persistent pauses do not clear automatically. No automatic rearm is implemented.
 
 ## Current limitations

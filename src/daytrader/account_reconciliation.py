@@ -43,7 +43,7 @@ def _same_decimal(left: Decimal | None, right: Decimal | None) -> bool:
     )
 
 
-def native_order_terms_match(order: dict[str, Any], vendor: dict[str, Any]) -> bool:
+def native_order_non_oco_terms_match(order: dict[str, Any], vendor: dict[str, Any]) -> bool:
     if order["leg"] == "entry":
         expected_action = "Buy" if order["side"] == "buy" else "SellShort"
     else:
@@ -55,10 +55,13 @@ def native_order_terms_match(order: dict[str, Any], vendor: dict[str, Any]) -> b
         and vendor["action"] == expected_action
         and vendor["order_type"] == expected_type
         and vendor["time_in_force"] == expected_tif
-        and vendor["oco"] == order["oco"]
         and _same_decimal(vendor["limit_price"], _optional_decimal(order["limit_price"]))
         and _same_decimal(vendor["stop_price"], _optional_decimal(order["stop_price"]))
     )
+
+
+def native_order_terms_match(order: dict[str, Any], vendor: dict[str, Any]) -> bool:
+    return native_order_non_oco_terms_match(order, vendor) and vendor["oco"] == order["oco"]
 
 
 class AccountFirstReconciler:
@@ -121,10 +124,17 @@ class AccountFirstReconciler:
                 executions[row["execution_id"]] = payload
         return orders, executions
 
-    @staticmethod
-    def _compare_order(local: dict[str, Any], vendor: dict[str, Any], reasons: set[str]) -> None:
+    def _compare_order(
+        self,
+        local: dict[str, Any],
+        vendor: dict[str, Any],
+        reasons: set[str],
+    ) -> None:
         row = local["row"]
-        payload = local["payload"]
+        payload = dict(local["payload"])
+        native_oco = self.store.native_atm_oco(str(payload["intent_id"]))
+        if native_oco is not None and payload["leg"] in {"stop", "target"}:
+            payload["oco"] = native_oco
         if row["state"] != vendor["state"]:
             reasons.add("owned_order_state_mismatch")
         if int(row["filled_quantity"]) != vendor["filled"] or not _same_decimal(
@@ -141,6 +151,11 @@ class AccountFirstReconciler:
         instrument = snapshot.snapshot.instrument
         if self.store.get_position(account, instrument) != snapshot.snapshot.signed_position:
             reasons.add("position_mismatch")
+        if not _same_decimal(
+            self.store.get_position_average_price(account, instrument),
+            snapshot.average_price,
+        ):
+            reasons.add("position_average_mismatch")
         if snapshot.order_status != "Connected":
             reasons.add("order_feed_disconnected")
         if snapshot.price_status != "Connected":

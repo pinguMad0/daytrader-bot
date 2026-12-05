@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +12,7 @@ from daytrader.execution import (
     ExecutionEvent,
     ExecutionOperation,
     IntentState,
+    NativeAtmTemplate,
     Order,
     OrderEvent,
     OrderSnapshot,
@@ -391,6 +393,64 @@ def test_wrong_side_execution_is_raw_logged_but_not_projected() -> None:
     assert applied is False
     assert store.get_position(ACCOUNT, INSTRUMENT) == 0
     assert "side" in store.pause_reason
+
+
+@pytest.mark.parametrize(
+    ("side", "price", "expected_position"),
+    [(Side.BUY, "5000.50", 1), (Side.SELL, "5000.00", -1)],
+)
+def test_limit_price_violation_records_exposure_and_pauses(
+    side: Side, price: str, expected_position: int
+) -> None:
+    intent = bracket()
+    if side is Side.SELL:
+        intent = replace(intent, entry=replace(intent.entry, side=side))
+    store = ExecutionStore(":memory:")
+    store.record_intent(intent)
+
+    applied = store.apply_execution(replace(execution_event(intent.entry), side=side, price=Decimal(price)))
+
+    assert applied is True
+    assert store.get_position(ACCOUNT, INSTRUMENT) == expected_position
+    assert store.get_order_projection(intent.entry.client_order_id)["filled_quantity"] == 1
+    assert "limit price" in store.pause_reason
+
+
+def test_invalid_atm_alignment_cannot_partially_commit_execution() -> None:
+    intent = build_bracket_intent(
+        account_alias=ACCOUNT,
+        instrument=INSTRUMENT,
+        side=Side.BUY,
+        entry_limit_price=Decimal("100.00"),
+        stop_price=Decimal("50.00"),
+        target_price=Decimal("150.00"),
+        config_hash="atm-atomicity-test",
+        created_time=NOW,
+        decision_time=NOW,
+    )
+    store = ExecutionStore(":memory:")
+    store.record_intent(
+        intent,
+        atm_template=NativeAtmTemplate(
+            stop_distance=Decimal("50"),
+            target_distance=Decimal("50"),
+        ),
+    )
+    store._connection.execute(
+        "CREATE TRIGGER fail_position_insert BEFORE INSERT ON positions "
+        "BEGIN SELECT RAISE(FAIL, 'forced position failure'); END"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced position failure"):
+        store.apply_execution(execution_event(intent.entry, price="25.00"))
+
+    state = store.canonical_state()
+    assert state["raw_events"] == []
+    assert state["executions"] == []
+    assert state["positions"] == []
+    assert state["last_sequence"] == 0
+    assert store.get_order_projection(intent.entry.client_order_id)["filled_quantity"] == 0
+    assert "forced position failure" in store.pause_reason
 
 
 def test_older_order_event_cannot_downgrade_execution_state() -> None:
@@ -809,6 +869,7 @@ def replay_execution_event(payload: str) -> ExecutionEvent:
         event_time=datetime.fromisoformat(raw["event_time"]),
         received_time=datetime.fromisoformat(raw["received_time"]),
         operation=ExecutionOperation(raw["operation"]),
+        vendor_order_id=raw.get("vendor_order_id"),
     )
 
 

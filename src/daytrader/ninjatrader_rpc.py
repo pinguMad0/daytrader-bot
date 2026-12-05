@@ -14,6 +14,7 @@ from typing import Any
 from daytrader.account_reconciliation import (
     AccountFirstReconciler,
     AccountReconciliationReport,
+    native_order_non_oco_terms_match,
     native_order_terms_match,
 )
 from daytrader.execution import (
@@ -406,6 +407,7 @@ def validate_native_event_envelope(
                 event_time=execution["time"],
                 received_time=captured_time,
                 operation=operation,
+                vendor_order_id=execution["order_id"] or None,
             )
         else:
             block_reason = "foreign_execution"
@@ -974,6 +976,26 @@ class NamedPipeSnapshotServer:
         self.close()
 
 
+def _order_with_bound_atm_oco(
+    store: ExecutionStore,
+    order: dict[str, Any],
+) -> dict[str, Any]:
+    bound_oco = store.native_atm_oco(str(order["intent_id"]))
+    if bound_oco is not None and order["leg"] in {"stop", "target"}:
+        return {**order, "oco": bound_oco}
+    return order
+
+
+def _atm_entry_ready(store: ExecutionStore, order: dict[str, Any]) -> bool:
+    for entry in store.bracket_orders(str(order["intent_id"])):
+        if entry["leg"] != "entry":
+            continue
+        binding = store.native_order_binding(str(entry["client_order_id"]))
+        projection = store.get_order_projection(str(entry["client_order_id"]))
+        return projection["filled_quantity"] > 0 and binding is not None and bool(binding["terms_valid"])
+    return False
+
+
 def _apply_native_event(
     store: ExecutionStore,
     envelope: NativeEventEnvelope,
@@ -990,6 +1012,15 @@ def _apply_native_event(
         )
         return applied, f"blocked:{reason}"
 
+    replayed = store.native_replay_disposition(
+        kind=envelope.kind,
+        event_id=envelope.event_id,
+        sequence=envelope.sequence,
+        payload=envelope.payload,
+        event=envelope.event,
+    )
+    if replayed is not None:
+        return False, replayed
     event = envelope.event
     if event is None:
         if envelope.block_reason is None:
@@ -999,22 +1030,58 @@ def _apply_native_event(
     if order is None or order["account_alias"] != account or order["instrument"] != instrument:
         return blocked(f"foreign_{envelope.kind}")
     if isinstance(event, OrderEvent):
-        if envelope.order is None or not native_order_terms_match(order, envelope.order):
+        if envelope.order is None:
             return blocked("owned_order_terms_mismatch")
-        return store.apply_order_event(event), "projected"
+        bound_oco = store.native_atm_oco(str(order["intent_id"]))
+        is_atm_child = order["leg"] in {"stop", "target"}
+        if bound_oco is not None and is_atm_child and envelope.order["oco"] != bound_oco:
+            return blocked("owned_atm_oco_mismatch")
+        atm_oco: str | None = None
+        if (
+            is_atm_child
+            and bound_oco is None
+            and store.native_atm_template(str(order["intent_id"])) is not None
+        ):
+            if not native_order_non_oco_terms_match(order, envelope.order):
+                return blocked("owned_order_terms_mismatch")
+            if not _atm_entry_ready(store, order):
+                return blocked("owned_atm_entry_not_ready")
+            if not envelope.order["oco"] or not envelope.order["oco"].strip():
+                return blocked("owned_order_terms_mismatch")
+            atm_oco = str(envelope.order["oco"])
+        elif not native_order_terms_match(
+            _order_with_bound_atm_oco(store, order),
+            envelope.order,
+        ):
+            return blocked("owned_order_terms_mismatch")
+        vendor_order_id = envelope.order["order_id"]
+        execution_order_ids = store.native_execution_vendor_order_ids(event.client_order_id)
+        if vendor_order_id and execution_order_ids and vendor_order_id not in execution_order_ids:
+            return blocked("owned_order_binding_mismatch")
+        return store.apply_order_event(
+            event,
+            atm_oco=atm_oco,
+            native_payload=envelope.payload,
+        ), "projected"
 
     binding = store.native_order_binding(event.client_order_id)
+    if binding is not None and not binding["terms_valid"]:
+        reason = binding["reason"]
+        if not isinstance(reason, str) or not reason:
+            raise SnapshotValidationError("invalid native order binding block reason")
+        return blocked(reason)
+    if (
+        order["leg"] in {"stop", "target"}
+        and store.native_atm_template(str(order["intent_id"])) is not None
+        and (binding is None or store.native_atm_oco(str(order["intent_id"])) is None)
+    ):
+        return blocked("owned_atm_child_unbound")
     if binding is not None:
-        if not binding["terms_valid"]:
-            reason = binding["reason"]
-            if not isinstance(reason, str) or not reason:
-                raise SnapshotValidationError("invalid native order binding block reason")
-            return blocked(reason)
         vendor_order_id = binding["vendor_order_id"]
         execution_order_id = envelope.execution["order_id"] if envelope.execution is not None else ""
         if vendor_order_id and execution_order_id and vendor_order_id != execution_order_id:
             return blocked("owned_order_binding_mismatch")
-    return store.apply_execution(event), "projected"
+    return store.apply_execution(event, native_payload=envelope.payload), "projected"
 
 
 def _owned_native_snapshot(
@@ -1036,7 +1103,7 @@ def _owned_native_snapshot(
             owned is not None
             and owned["account_alias"] == account
             and owned["instrument"] == instrument
-            and native_order_terms_match(owned, vendor)
+            and native_order_terms_match(_order_with_bound_atm_oco(store, owned), vendor)
         ):
             owned_orders.append(order)
     return replace(snapshot.snapshot, orders=tuple(owned_orders))

@@ -7,7 +7,7 @@
 Event-driven infrastructure for MNQ (Micro E-mini Nasdaq-100 futures) research, deterministic replay, local paper execution, and read-only NinjaTrader reconciliation.
 
 > [!WARNING]
-> **Development status: v0.1.1 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, neural network, NinjaTrader order adapter, broker-hosted paper order, or live-order support.
+> **Development status: v0.1.2 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, neural network, NinjaTrader order adapter, broker-hosted paper order, or live-order support.
 
 NinjaTrader integration is read-only. Synthetic fixtures and local paper execution are test infrastructure, not evidence of a profitable edge.
 
@@ -29,8 +29,10 @@ See the [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [s
 - Read-only account/order/execution/position snapshots over a current-user Windows named pipe
 - Separate canonical and vendor instrument identities for native reconciliation filtering
 - Durable native order/execution event journaling, cursor replay, and snapshot high-water marks
-- Account-first audits and persistent fail-closed handling for mismatches, foreign activity, disconnects, and ambiguous state
+- Account-first audits with execution-derived position quantity/average-cost checks and persistent fail-closed handling for mismatches, foreign activity, disconnects, and ambiguous state
 - Conflict-checked blocked evidence that does not mutate owned order or position projections
+- Bidirectional vendor order-binding checks and fail-closed limit-price/dual-exit safeguards that preserve actual exposure
+- Optional native ATM templates with fill-aligned exit prices and durable shared-OCO correlation after a terms-valid filled entry
 
 Runtime journals, account configuration, research data, and execution databases are intentionally absent. A fresh clone contains only source, tests, synthetic examples, and placeholder configuration.
 

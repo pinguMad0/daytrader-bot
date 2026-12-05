@@ -4,6 +4,21 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-05
+
+### Added
+
+- Add opt-in native ATM templates with explicit child identities/distances, entry-fill-aligned exit prices, and durable shared-OCO binding after a terms-valid filled entry; premature or unbound child callbacks fail closed.
+
+### Fixed
+
+- Preserve original native replay envelopes/dispositions across later ATM bindings and conflicts, reject same-ID altered terms, and handle null/empty/whitespace OCO as durable blocked evidence.
+- Keep invalid ATM price alignment and pause updates inside the surrounding execution transaction so later failures cannot commit partial fills, cursors, or positions.
+- Cross-check vendor order IDs in either native callback order and block conflicting execution-first/order-later bindings without mutating owned projections.
+- Preserve authoritative execution exposure while pausing on limit-price violations or execution evidence from both bracket exits.
+- Add native regression coverage for owned exit flattening, sibling cancellation, abnormal dual-exit fills, and exact restart replay without duplicate exposure.
+- Compare execution-derived position average cost with vendor snapshots, including reduction, flat, and reversal handling, instead of accepting quantity-only agreement.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

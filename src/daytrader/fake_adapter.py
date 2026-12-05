@@ -110,6 +110,7 @@ class DeterministicFakeAdapter:
             "event_time": event.event_time,
             "received_time": event.received_time,
             "operation": event.operation.value,
+            "vendor_order_id": event.vendor_order_id,
         }
 
     @staticmethod
@@ -137,6 +138,7 @@ class DeterministicFakeAdapter:
             event_time=datetime.fromisoformat(str(raw["event_time"])),
             received_time=datetime.fromisoformat(str(raw["received_time"])),
             operation=ExecutionOperation(str(raw["operation"])),
+            vendor_order_id=(str(raw["vendor_order_id"]) if raw.get("vendor_order_id") is not None else None),
         )
 
     def _persist(self) -> None:

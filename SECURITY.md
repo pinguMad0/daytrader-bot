@@ -2,7 +2,7 @@
 
 ## Development status
 
-This project is **v0.1.1 / pre-alpha work in progress**. It is incomplete research and execution infrastructure, not a production trading system. APIs, file formats, safeguards, and behavior may change substantially.
+This project is **v0.1.2 / pre-alpha work in progress**. It is incomplete research and execution infrastructure, not a production trading system. APIs, file formats, safeguards, and behavior may change substantially.
 
 Only the latest public `main` branch and the most recent tagged release are reviewed. Older pre-release snapshots are not maintained.
 
@@ -12,6 +12,7 @@ Only the latest public `main` branch and the most recent tagged release are revi
 - Local paper execution and deterministic fake adapters are test infrastructure, not broker evidence.
 - The quote feed is loopback-only UDP. The reconciliation pipe is restricted to the current Windows user and uses bounded, cancellable I/O.
 - NinjaTrader collections are not assumed to provide atomic account snapshots. Reconciliation failures, incomplete history, ambiguous ownership, foreign activity, and stale data must fail closed.
+- Native replay compares original envelopes and dispositions, altered same-ID content is rejected, and ATM alignment/pause changes must remain inside the surrounding execution transaction.
 - Risk controls and execution projections are deterministic and outside model/LLM control.
 - Runtime journals, execution databases, account aliases, local AddOn configuration, and credentials are private local inputs and must never be committed.
 - Dependencies and GitHub Actions are additional trust boundaries. Review updates rather than assuming upstream code is safe.

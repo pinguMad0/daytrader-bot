@@ -209,6 +209,23 @@ def test_matching_execution_filled_order_and_position_are_clean() -> None:
     assert report.reasons == ()
 
 
+def test_position_average_price_mismatch_pauses() -> None:
+    store = ExecutionStore(":memory:")
+    intent = bracket()
+    store.record_intent(intent)
+    event = execution_event(intent.entry)
+    store.apply_execution(event)
+    payload = raw_snapshot()
+    payload["position"] = {"signed_quantity": 1, "average_price": "9999.00"}
+    payload["orders"] = [vendor_order(intent.entry, state="Filled", filled=1)]
+    payload["executions"] = [vendor_execution(event)]
+
+    report = AccountFirstReconciler(store).reconcile(rpc_snapshot(payload), NOW)
+
+    assert report.status is AccountObservationStatus.MISMATCH
+    assert "position_average_mismatch" in report.reasons
+
+
 def test_owned_order_state_mismatch_pauses() -> None:
     store = ExecutionStore(":memory:")
     intent = bracket()

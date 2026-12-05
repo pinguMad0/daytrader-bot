@@ -13,6 +13,7 @@ from daytrader.execution import (
     ExecutionEvent,
     ExecutionOperation,
     IntentState,
+    NativeAtmTemplate,
     OrderCommand,
     OrderEvent,
     OrderState,
@@ -21,6 +22,7 @@ from daytrader.execution import (
     canonical_json,
     payload_hash,
 )
+from daytrader.models import Side
 
 
 class ExecutionStore:
@@ -87,6 +89,11 @@ class ExecutionStore:
                     stream_sequence INTEGER NOT NULL UNIQUE,
                     payload_hash TEXT NOT NULL,
                     payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS native_event_envelopes (
+                    event_id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    disposition TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS snapshots (
                     watermark INTEGER PRIMARY KEY,
@@ -165,7 +172,12 @@ class ExecutionStore:
             }
         )
 
-    def record_intent(self, intent: BracketIntent) -> None:
+    def record_intent(
+        self,
+        intent: BracketIntent,
+        *,
+        atm_template: NativeAtmTemplate | None = None,
+    ) -> None:
         with self._connection:
             self._connection.execute(
                 "INSERT INTO intents(intent_id, payload, state) VALUES (?, ?, ?)",
@@ -179,6 +191,14 @@ class ExecutionStore:
                         intent.intent_id,
                         canonical_json(order.to_dict()),
                         OrderState.NOT_SENT.value,
+                    ),
+                )
+            if atm_template is not None:
+                self._connection.execute(
+                    "INSERT INTO metadata(key, value) VALUES (?, ?)",
+                    (
+                        f"native_atm_template:{intent.intent_id}",
+                        canonical_json(atm_template.to_dict()),
                     ),
                 )
 
@@ -379,6 +399,13 @@ class ExecutionStore:
         ).fetchone()
         return json.loads(row["payload"]) if row is not None else None
 
+    def bracket_orders(self, intent_id: str) -> list[dict[str, object]]:
+        rows = self._connection.execute(
+            "SELECT payload FROM orders WHERE intent_id = ?",
+            (intent_id,),
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
     def native_order_binding(self, client_order_id: str) -> dict[str, object] | None:
         rows = self._connection.execute(
             "SELECT event_type, stream_sequence, payload FROM raw_events "
@@ -404,6 +431,93 @@ class ExecutionStore:
                     "reason": payload["block_reason"],
                 }
         return None
+
+    def _record_native_envelope(self, event_id: str, payload: str, disposition: str) -> None:
+        self._connection.execute(
+            "INSERT INTO native_event_envelopes(event_id, payload, disposition) VALUES (?, ?, ?)",
+            (event_id, payload, disposition),
+        )
+
+    def native_replay_disposition(
+        self,
+        *,
+        kind: str,
+        event_id: str,
+        sequence: int,
+        payload: str,
+        event: OrderEvent | ExecutionEvent | None,
+    ) -> str | None:
+        if kind not in {"order", "execution"}:
+            raise ValueError("native replay kind must be order or execution")
+        row = self._connection.execute(
+            "SELECT event_type, stream_sequence, payload FROM raw_events WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if int(row["stream_sequence"]) != sequence:
+            raise ValueError("event ID was reused with a different sequence")
+        native = self._connection.execute(
+            "SELECT payload, disposition FROM native_event_envelopes WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        if native is not None:
+            if native["payload"] != payload:
+                raise ValueError("event ID was reused with different content")
+            return str(native["disposition"])
+        if row["event_type"] == kind:
+            if event is None:
+                raise ValueError("projected event ID was reused as blocked evidence")
+            expected = (
+                self._order_event_payload(event)
+                if isinstance(event, OrderEvent)
+                else self._execution_payload(event)
+            )
+            if row["payload"] != expected:
+                raise ValueError("event ID was reused with different content")
+            return None
+        if row["event_type"] == f"blocked_{kind}":
+            blocked = json.loads(row["payload"])
+            reason = blocked["block_reason"]
+            expected = canonical_json(
+                {
+                    "event_id": event_id,
+                    "sequence": sequence,
+                    "kind": kind,
+                    "payload": payload,
+                    "block_reason": reason,
+                }
+            )
+            if row["payload"] != expected:
+                raise ValueError("event ID was reused with different content")
+            return f"blocked:{reason}"
+        raise ValueError("event ID was reused with different content")
+
+    def native_atm_template(self, intent_id: str) -> NativeAtmTemplate | None:
+        row = self._connection.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (f"native_atm_template:{intent_id}",),
+        ).fetchone()
+        return NativeAtmTemplate.from_dict(json.loads(row["value"])) if row is not None else None
+
+    def native_atm_oco(self, intent_id: str) -> str | None:
+        row = self._connection.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (f"native_atm_oco:{intent_id}",),
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def native_execution_vendor_order_ids(self, client_order_id: str) -> set[str]:
+        rows = self._connection.execute("SELECT payload FROM executions").fetchall()
+        identities = set()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if payload["client_order_id"] != client_order_id:
+                continue
+            vendor_order_id = payload.get("vendor_order_id")
+            if isinstance(vendor_order_id, str) and vendor_order_id:
+                identities.add(vendor_order_id)
+        return identities
 
     def _order_payload(self, client_order_id: str) -> dict[str, object]:
         order = self.find_order(client_order_id)
@@ -435,6 +549,7 @@ class ExecutionStore:
             with self._connection:
                 if not self._begin_event(f"blocked_{kind}", event_id, sequence, canonical):
                     return False
+                self._record_native_envelope(event_id, payload, f"blocked:{reason}")
                 self._connection.execute(
                     "UPDATE pause_state SET reason = ? WHERE id = 1",
                     (f"native event blocked: {reason}",),
@@ -474,6 +589,7 @@ class ExecutionStore:
                 "event_time": event.event_time,
                 "received_time": event.received_time,
                 "operation": event.operation.value,
+                "vendor_order_id": event.vendor_order_id,
             }
         )
 
@@ -490,6 +606,7 @@ class ExecutionStore:
                 "commission": event.commission,
                 "event_time": event.event_time,
                 "operation": event.operation.value,
+                "vendor_order_id": event.vendor_order_id,
             }
         )
 
@@ -542,12 +659,101 @@ class ExecutionStore:
             (state.value, self._utc_text(order_time), vendor_order_id, client_order_id),
         )
 
-    def apply_order_event(self, event: OrderEvent) -> bool:
+    def _align_native_atm_exits(
+        self,
+        entry: dict[str, object],
+        average_fill_price: Decimal,
+    ) -> None:
+        template = self.native_atm_template(str(entry["intent_id"]))
+        if template is None or entry["leg"] != "entry":
+            return
+        direction = Side(str(entry["side"])).direction
+        prices = {
+            "stop": average_fill_price - template.stop_distance * direction,
+            "target": average_fill_price + template.target_distance * direction,
+        }
+        if any(price <= 0 for price in prices.values()):
+            self._connection.execute(
+                "UPDATE pause_state SET reason = ? WHERE id = 1",
+                ("ATM fill price produces invalid bracket exit prices",),
+            )
+            return
+        for leg, price in prices.items():
+            row = self._connection.execute(
+                "SELECT payload FROM orders WHERE intent_id = ? AND client_order_id != ?",
+                (entry["intent_id"], entry["client_order_id"]),
+            )
+            for order_row in row:
+                order = json.loads(order_row["payload"])
+                if order["leg"] != leg:
+                    continue
+                field = "stop_price" if leg == "stop" else "limit_price"
+                order[field] = format(price.normalize(), "f")
+                self._connection.execute(
+                    "UPDATE orders SET payload = ? WHERE client_order_id = ?",
+                    (canonical_json(order), order["client_order_id"]),
+                )
+        intent_row = self._connection.execute(
+            "SELECT payload FROM intents WHERE intent_id = ?",
+            (entry["intent_id"],),
+        ).fetchone()
+        intent_payload = json.loads(intent_row["payload"])
+        for order in intent_payload["orders"]:
+            if order["leg"] in prices:
+                field = "stop_price" if order["leg"] == "stop" else "limit_price"
+                order[field] = format(prices[order["leg"]].normalize(), "f")
+        self._connection.execute(
+            "UPDATE intents SET payload = ? WHERE intent_id = ?",
+            (canonical_json(intent_payload), entry["intent_id"]),
+        )
+
+    def _bind_native_atm_oco(self, order: dict[str, object], oco: str | None) -> None:
+        if oco is None:
+            return
+        if (
+            order["leg"] not in {"stop", "target"}
+            or self.native_atm_template(str(order["intent_id"])) is None
+            or not oco.strip()
+        ):
+            raise ValueError("invalid native ATM child binding")
+        existing = self.native_atm_oco(str(order["intent_id"]))
+        if existing is not None:
+            if existing != oco:
+                raise ValueError("native ATM OCO identity changed")
+            return
+        entry_row = self._connection.execute(
+            "SELECT client_order_id, payload, filled_quantity FROM orders WHERE intent_id = ?",
+            (order["intent_id"],),
+        ).fetchall()
+        for candidate in entry_row:
+            payload = json.loads(candidate["payload"])
+            if payload["leg"] != "entry":
+                continue
+            binding = self.native_order_binding(candidate["client_order_id"])
+            if int(candidate["filled_quantity"]) <= 0 or binding is None or not binding["terms_valid"]:
+                raise ValueError("native ATM entry is not filled and terms-valid")
+            self._connection.execute(
+                "INSERT INTO metadata(key, value) VALUES (?, ?)",
+                (f"native_atm_oco:{order['intent_id']}", oco),
+            )
+            return
+        raise ValueError("native ATM entry is missing")
+
+    def apply_order_event(
+        self,
+        event: OrderEvent,
+        *,
+        atm_oco: str | None = None,
+        native_payload: str | None = None,
+    ) -> bool:
         payload = self._order_event_payload(event)
         try:
             with self._connection:
                 if not self._begin_event("order", event.event_id, event.sequence, payload):
                     return False
+                if native_payload is not None:
+                    self._record_native_envelope(event.event_id, native_payload, "projected")
+                self._bind_native_atm_oco(self._order_payload(event.client_order_id), atm_oco)
                 current = self.get_order_projection(event.client_order_id)
                 if current["state"] is OrderState.FILLED and event.state is OrderState.REJECTED:
                     self.pause("terminal conflict: executed order later became rejected")
@@ -572,13 +778,15 @@ class ExecutionStore:
             self.pause(f"order event rejected: {exc}")
             raise
 
-    def apply_execution(self, event: ExecutionEvent) -> bool:
+    def apply_execution(self, event: ExecutionEvent, *, native_payload: str | None = None) -> bool:
         payload = self._execution_payload(event)
         identity_payload = self._execution_identity_payload(event)
         try:
             with self._connection:
                 if not self._begin_event("execution", event.event_id, event.sequence, payload):
                     return False
+                if native_payload is not None:
+                    self._record_native_envelope(event.event_id, native_payload, "projected")
                 order = self._order_payload(event.client_order_id)
                 if order["account_alias"] != event.account_alias:
                     self.pause("execution account does not match its order")
@@ -635,6 +843,8 @@ class ExecutionStore:
                     "last_order_time = ? WHERE client_order_id = ?",
                     (new_quantity, str(average), state.value, last_order_time, event.client_order_id),
                 )
+                if previous_quantity < int(order["quantity"]) and new_quantity == int(order["quantity"]):
+                    self._align_native_atm_exits(order, average)
                 signed_delta = event.quantity * event.side.direction
                 self._connection.execute(
                     "INSERT INTO positions(account_alias, instrument, signed_quantity) VALUES (?, ?, ?) "
@@ -644,6 +854,26 @@ class ExecutionStore:
                 )
                 if new_quantity > int(order["quantity"]):
                     self.pause("overfill recorded from authoritative executions")
+                limit_price = Decimal(str(order["limit_price"])) if order["limit_price"] is not None else None
+                if limit_price is not None and (
+                    (event.side is Side.BUY and event.price > limit_price)
+                    or (event.side is Side.SELL and event.price < limit_price)
+                ):
+                    self.pause("execution price violates the approved limit price")
+                if order["leg"] in {"stop", "target"}:
+                    other_exits = self._connection.execute(
+                        "SELECT payload, filled_quantity FROM orders "
+                        "WHERE intent_id = ? AND client_order_id != ?",
+                        (order["intent_id"], event.client_order_id),
+                    ).fetchall()
+                    for other_exit in other_exits:
+                        other_order = json.loads(other_exit["payload"])
+                        if (
+                            other_order["leg"] in {"stop", "target"}
+                            and int(other_exit["filled_quantity"]) > 0
+                        ):
+                            self.pause("both bracket exits have execution evidence")
+                            break
                 return True
         except Exception as exc:
             self.pause(f"execution rejected: {exc}")
@@ -655,6 +885,40 @@ class ExecutionStore:
             (account_alias, instrument),
         ).fetchone()
         return int(row["signed_quantity"]) if row is not None else 0
+
+    def get_position_average_price(self, account_alias: str, instrument: str) -> Decimal | None:
+        """Reduce unique executions into current exposure's volume-weighted average cost."""
+        orders = {
+            row["client_order_id"]: json.loads(row["payload"])
+            for row in self._connection.execute("SELECT client_order_id, payload FROM orders")
+        }
+        events = self._connection.execute(
+            "SELECT payload FROM raw_events WHERE event_type = 'execution' ORDER BY stream_sequence"
+        ).fetchall()
+        seen: set[tuple[str, str]] = set()
+        quantity = 0
+        average: Decimal | None = None
+        for row in events:
+            event = json.loads(row["payload"])
+            identity = (event["account_alias"], event["execution_id"])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            order = orders.get(event["client_order_id"])
+            if event["account_alias"] != account_alias or order is None or order["instrument"] != instrument:
+                continue
+            signed_delta = int(event["quantity"]) * Side(event["side"]).direction
+            price = Decimal(str(event["price"]))
+            if quantity == 0:
+                average = price
+            elif quantity * signed_delta > 0:
+                average = (average * abs(quantity) + price * abs(signed_delta)) / abs(quantity + signed_delta)
+            elif quantity + signed_delta == 0:
+                average = None
+            elif (quantity + signed_delta) * quantity < 0:
+                average = price
+            quantity += signed_delta
+        return average.quantize(DECIMAL_QUANTUM, rounding=ROUND_HALF_EVEN) if average is not None else None
 
     def get_order_projection(self, client_order_id: str) -> dict[str, object]:
         row = self._connection.execute(

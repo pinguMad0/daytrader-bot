@@ -13,7 +13,7 @@ wheels = [
 
 [[package]]
 name = "daytrader-bot"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "pywin32", marker = "sys_platform == 'win32'" },

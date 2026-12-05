@@ -84,6 +84,29 @@ class ExecutionOperation(StrEnum):
     REMOVE = "remove"
 
 
+@dataclass(frozen=True)
+class NativeAtmTemplate:
+    stop_distance: Decimal
+    target_distance: Decimal
+
+    def __post_init__(self) -> None:
+        require_finite(self.stop_distance, positive=True)
+        require_finite(self.target_distance, positive=True)
+
+    def to_dict(self) -> dict[str, Decimal]:
+        return {
+            "stop_distance": self.stop_distance,
+            "target_distance": self.target_distance,
+        }
+
+    @staticmethod
+    def from_dict(raw: dict[str, object]) -> NativeAtmTemplate:
+        return NativeAtmTemplate(
+            stop_distance=Decimal(str(raw["stop_distance"])),
+            target_distance=Decimal(str(raw["target_distance"])),
+        )
+
+
 class SnapshotResult(StrEnum):
     APPLIED = "applied"
     DUPLICATE_CLEAN = "duplicate_clean"
@@ -233,6 +256,7 @@ class ExecutionEvent:
     event_time: datetime
     received_time: datetime
     operation: ExecutionOperation = ExecutionOperation.NEW
+    vendor_order_id: str | None = None
 
     def __post_init__(self) -> None:
         require_aware(self.event_time)
