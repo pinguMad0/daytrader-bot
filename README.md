@@ -7,13 +7,13 @@
 Event-driven infrastructure for MNQ (Micro E-mini Nasdaq-100 futures) research, deterministic replay, local paper execution, and read-only NinjaTrader reconciliation.
 
 > [!WARNING]
-> **Development status: v0.1.2 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, neural network, NinjaTrader order adapter, broker-hosted paper order, or live-order support.
+> **Development status: v0.1.3 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, neural network, NinjaTrader order adapter, broker-hosted paper-order adapter, or live-order support. Runtime verification orders are manual only.
 
 NinjaTrader integration is read-only. Synthetic fixtures and local paper execution are test infrastructure, not evidence of a profitable edge.
 
 ## Project status
 
-Implemented components provide testable foundations for deterministic replay, local paper execution, and read-only reconciliation. Important capabilities remain unimplemented, including continuous production orchestration, complete downtime recovery, deliberate operator rearm, verified hosted protection, and every form of order routing.
+Implemented components provide testable foundations for deterministic replay, local paper execution, and read-only reconciliation. Important capabilities remain unimplemented, including continuous production orchestration, complete downtime recovery, deliberate operator rearm, and every form of order routing. A limited installed stop-first ATM/OCO smoke does not establish general hosted-protection readiness.
 
 See the [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for current conventions and boundaries.
 
@@ -29,10 +29,13 @@ See the [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [s
 - Read-only account/order/execution/position snapshots over a current-user Windows named pipe
 - Separate canonical and vendor instrument identities for native reconciliation filtering
 - Durable native order/execution event journaling, cursor replay, and snapshot high-water marks
-- Account-first audits with execution-derived position quantity/average-cost checks and persistent fail-closed handling for mismatches, foreign activity, disconnects, and ambiguous state
+- Account-first audits with execution-derived position quantity/average-cost checks and persistent fail-closed handling for mismatches, foreign activity, initial transport failures, disconnects, and ambiguous state
+- Journal-directory writer-lock enforcement for every execution-database path
 - Conflict-checked blocked evidence that does not mutate owned order or position projections
 - Bidirectional vendor order-binding checks and fail-closed limit-price/dual-exit safeguards that preserve actual exposure
 - Optional native ATM templates with fill-aligned exit prices and durable shared-OCO correlation after a terms-valid filled entry
+- Long/short lifecycle, open-position recovery, missing-child audit, and exact restart-replay regression coverage
+- Controlled read-only installed verification of a quantity-one long ATM entry, fill-aligned children, owned stop execution, OCO sibling cancellation, flat recovery, listener restart, and exact original-envelope replay
 
 Runtime journals, account configuration, research data, and execution databases are intentionally absent. A fresh clone contains only source, tests, synthetic examples, and placeholder configuration.
 

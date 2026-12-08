@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for contributing. This project is **v0.1.2 / pre-alpha work in progress**, so design review is recommended before substantial changes.
+Thank you for contributing. This project is **v0.1.3 / pre-alpha work in progress**, so design review is recommended before substantial changes.
 
 ## Development setup
 

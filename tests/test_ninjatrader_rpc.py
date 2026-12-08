@@ -315,6 +315,38 @@ def test_observer_failure_prevents_snapshot_acknowledgement(
     assert acknowledgements == []
 
 
+def test_cli_rejects_execution_db_outside_journal_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from daytrader.ninjatrader_rpc import main
+
+    journal = tmp_path / "journal"
+    external_db = tmp_path / "external.db"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "daytrader.ninjatrader_rpc",
+            "--account",
+            ACCOUNT,
+            "--journal-dir",
+            str(journal),
+            "--execution-db",
+            str(external_db),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        main()
+
+    assert error.value.code == 2
+    assert "directly inside --journal-dir" in capsys.readouterr().err
+    assert not external_db.exists()
+    assert not journal.exists()
+
+
 def test_cli_retries_handshake_disconnect(tmp_path: Path) -> None:
     if win32file is None or win32pipe is None or pywintypes is None:
         pytest.skip("named-pipe transport requires Windows")
@@ -398,7 +430,7 @@ def test_cli_retries_handshake_disconnect(tmp_path: Path) -> None:
     snapshot_event = next(event for event in events if event.get("sequence") == 1)
     assert snapshot_event["reconciliation"] == "clean"
     assert snapshot_event["reconciliation_reasons"] == []
-    assert snapshot_event["execution_paused"] is False
+    assert snapshot_event["execution_paused"] is True
     assert (tmp_path / "execution.db").exists()
 
 

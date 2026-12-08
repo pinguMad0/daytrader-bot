@@ -73,11 +73,11 @@ class AccountFirstReconciler:
             self.store.pause(ACCOUNT_FIRST_PENDING)
 
     def block_disconnect(self) -> None:
-        if self.store.pause_reason is None:
+        if self.store.pause_reason in {None, ACCOUNT_FIRST_PENDING}:
             self.store.pause(ACCOUNT_FIRST_DISCONNECTED)
 
     def block_protocol_failure(self) -> None:
-        if self.store.pause_reason is None:
+        if self.store.pause_reason in {None, ACCOUNT_FIRST_PENDING}:
             self.store.pause(ACCOUNT_FIRST_PROTOCOL_FAILURE)
 
     @staticmethod

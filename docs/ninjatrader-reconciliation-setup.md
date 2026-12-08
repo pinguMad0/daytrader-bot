@@ -38,7 +38,7 @@ uv run python -m daytrader.ninjatrader_rpc --account YOUR_SIM_ACCOUNT --instrume
 
 Use the same private account alias as the local AddOn configuration. `--count 1` exits after one newly accepted snapshot; `--count 0` runs until Ctrl+C. Only one listener may use a journal directory at a time.
 
-The default runtime location is `runtime/reconciliation/`, including its SQLite execution database and derived journals. Keep this directory out of version control.
+The default runtime location is `runtime/reconciliation/`, including its SQLite execution database and derived journals. An explicit `--execution-db` must resolve directly inside `--journal-dir`; external paths are rejected so every database writer remains under the same journal lock scope. Keep this directory out of version control.
 
 ## Native journal and replay
 
@@ -56,18 +56,24 @@ Legacy snapshot polling remains supported for observational use. Native snapshot
 - `event_high_water`, independent of the snapshot poll `sequence`
 - `atomic: false`
 
-A snapshot cannot advance beyond processed native event history. Stale snapshots cannot roll back newer execution evidence. A high-water mark is a merge boundary, not proof of transactionally consistent NinjaTrader account collections.
+A snapshot cannot advance beyond processed native event history. Stale snapshots cannot roll back newer execution evidence. A high-water mark is a merge boundary, not proof of transactionally consistent NinjaTrader account collections. Owned native snapshots use the execution-derived local signed position; non-atomic vendor position and average-price values are checked only by the separate full-account audit and cannot redefine an owned watermark.
 
 Blank, unknown, foreign, duplicate, or terms-mismatched activity is committed as blocked evidence without changing owned projections. The full unfiltered account snapshot still undergoes audit and can produce `foreign_order`, `foreign_execution`, ownership, terms, position, feed, or reset mismatch reasons.
 
-Optional native ATM templates persist fill-aligned exit terms and bind one shared OCO only after a terms-valid filled entry. Premature children, unbound child executions, and conflicting sibling OCO values fail closed. Synthetic lifecycle coverage does not prove installed-NinjaTrader ATM behavior.
+Optional native ATM templates persist fill-aligned exit terms and bind one shared OCO only after a terms-valid filled entry. Premature children, unbound child executions, and conflicting sibling OCO values fail closed. Synthetic long/short lifecycle and open-position recovery coverage remains necessary, and missing working children must still fail the full account audit. Limited installed smokes have verified quantity-one long stop-first and target-first lifecycles, OCO sibling cancellation, flat recovery, abrupt Python open-position restart, and exact original-envelope replay. These results are not general production, graceful-restart, short-side, or failure-survival claims.
 
 A clean initial observation can release only the initial account-first pending gate. Disconnect, mismatch, protocol-failure, and other persistent pauses do not clear automatically. No automatic rearm is implemented.
+
+## Orchestration and rearm boundary
+
+The continuous listener retries ordinary pipe EOF only; fatal validation, persistence, identity, gap, and unexpected failures terminate instead of entering blind reconnect loops. Restarting only Python retains the AddOn session and continuous poll sequence. AddOn reload creates a new session whose poll sequence restarts at 1 and requires a separate reviewed journal procedure. Production service supervision, freshness watchdog/backoff, and complete downtime history remain unimplemented.
+
+Deliberate rearm remains design-only. Its reviewed contract requires a fresh native poll with an accepted high-water merge, clean full-account audit, flat position/no working orders, complete contiguous native history, no unresolved commands, exact single-use operator approval, and append-only gate history. A clean poll, new journal, reconnect, or run-epoch change is not rearm; never edit pause state manually.
 
 ## Current limitations
 
 - `Account.Executions` is current-session only; arbitrary historical execution recovery is not provided.
-- NinjaTrader callback ordering, execution-ID stability, timestamp behavior, OCO behavior, and snapshot consistency must be verified in the installed version before relying on them.
+- Installed verification is limited to observed callback orderings, stable execution IDs in the tested fixtures, quantity-one long stop-first/target-first OCO lifecycles, and abrupt Python open-position recovery. Additional callback/order variations, controlled graceful open-position restart, short-side behavior, timestamp behavior, NinjaTrader/network/machine failure survival, and snapshot consistency require separate verification before reliance.
 - Nonzero or unexplained exposure must remain blocked rather than becoming an automatic baseline.
 - Continuous orchestration, deliberate operator rearm, complete downtime history, and all order routing remain unimplemented.
-- Synthetic and real-pipe fixtures do not prove installed-NinjaTrader behavior or a profitable edge.
+- Synthetic, real-pipe, and limited installed fixtures do not prove production readiness or a profitable edge.

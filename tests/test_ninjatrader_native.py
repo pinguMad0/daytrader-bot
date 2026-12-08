@@ -97,14 +97,15 @@ def raw_execution(order, *, operation="Add"):
     }
 
 
-def atm_fixture(store, *, price="5000.25"):
+def atm_fixture(store, *, price="5000.25", side=Side.BUY):
+    direction = side.direction
     base = build_bracket_intent(
         account_alias=ACCOUNT,
         instrument=INSTRUMENT,
-        side=Side.BUY,
+        side=side,
         entry_limit_price=Decimal(price),
-        stop_price=Decimal(price) - Decimal("50"),
-        target_price=Decimal(price) + Decimal("50"),
+        stop_price=Decimal(price) - Decimal("50") * direction,
+        target_price=Decimal(price) + Decimal("50") * direction,
         config_hash="native-atm-test",
         created_time=NOW,
         decision_time=NOW,
@@ -504,6 +505,34 @@ def test_native_snapshot_cannot_skip_unprocessed_event_history() -> None:
     assert "watermark exceeds" in store.pause_reason
 
 
+def test_owned_snapshot_ignores_nonatomic_vendor_position_changes_at_same_high_water() -> None:
+    store = ExecutionStore(":memory:")
+    store.bind_native_stream(STREAM, ACCOUNT, INSTRUMENT)
+    first = validate_snapshot(
+        native_snapshot(high_water=0),
+        expected_account=ACCOUNT,
+        expected_instrument=INSTRUMENT,
+    )
+    first_owned = _owned_native_snapshot(store, first, ACCOUNT, INSTRUMENT)
+    assert store.apply_snapshot(first_owned) is SnapshotResult.APPLIED
+
+    delayed_payload = native_snapshot(sequence=2, high_water=0)
+    delayed_payload["position"] = {"signed_quantity": 1, "average_price": "5000.25"}
+    delayed = validate_snapshot(
+        delayed_payload,
+        expected_account=ACCOUNT,
+        expected_instrument=INSTRUMENT,
+    )
+    delayed_owned = _owned_native_snapshot(store, delayed, ACCOUNT, INSTRUMENT)
+
+    assert delayed_owned.signed_position == 0
+    assert store.apply_snapshot(delayed_owned) is SnapshotResult.DUPLICATE_CLEAN
+    report = AccountFirstReconciler(store).reconcile(delayed, NOW)
+    assert report.status.value == "mismatch"
+    assert "position_mismatch" in report.reasons
+    assert "position_average_mismatch" in report.reasons
+
+
 def test_execution_after_terms_mismatched_order_remains_blocked() -> None:
     store = ExecutionStore(":memory:")
     intent = bracket()
@@ -789,6 +818,166 @@ def test_atm_children_bind_fill_aligned_shared_oco_and_survive_restart(tmp_path:
         assert apply_frame(recovered, frame) == (False, "projected")
     assert recovered.canonical_state() == before
     assert recovered.get_position(ACCOUNT, INSTRUMENT) == 0
+
+
+def test_short_atm_lifecycle_aligns_prices_and_replays_after_restart(tmp_path: Path) -> None:
+    path = tmp_path / "short-atm-native.db"
+    store = ExecutionStore(path)
+    intent = atm_fixture(store, side=Side.SELL)
+    entry_fill = atm_execution(intent.entry, "vendor-entry", "execution-entry", price="5000.50")
+    target_fill = atm_execution(intent.target, "vendor-target", "execution-target", price="4950.50")
+    stop_working = atm_order(intent.stop, "vendor-stop", "native-oco-short")
+    stop_working["stop_price"] = "5050.50"
+    target_working = atm_order(intent.target, "vendor-target", "native-oco-short")
+    target_working["limit_price"] = "4950.50"
+    target_filled = atm_order(
+        intent.target,
+        "vendor-target",
+        "native-oco-short",
+        state="Filled",
+        filled=1,
+    )
+    target_filled.update(limit_price="4950.50", average_fill_price="4950.50")
+    stop_cancelled = atm_order(intent.stop, "vendor-stop", "native-oco-short", state="Cancelled")
+    stop_cancelled["stop_price"] = "5050.50"
+    frames = (
+        native_frame("order_event", 1, atm_order(intent.entry, "vendor-entry", None)),
+        native_frame("execution_event", 2, entry_fill),
+        native_frame(
+            "order_event", 3, atm_order(intent.entry, "vendor-entry", None, state="Filled", filled=1)
+        ),
+        native_frame("order_event", 4, stop_working),
+        native_frame("order_event", 5, target_working),
+        native_frame("execution_event", 6, target_fill),
+        native_frame("order_event", 7, target_filled),
+        native_frame("order_event", 8, stop_cancelled),
+    )
+
+    for frame in frames:
+        assert apply_frame(store, frame) == (True, "projected")
+
+    assert Decimal(store.find_order(intent.stop.client_order_id)["stop_price"]) == Decimal("5050.50")
+    assert Decimal(store.find_order(intent.target.client_order_id)["limit_price"]) == Decimal("4950.50")
+    assert store.get_position(ACCOUNT, INSTRUMENT) == 0
+    assert store.get_order_projection(intent.target.client_order_id)["state"] is OrderState.FILLED
+    assert store.get_order_projection(intent.stop.client_order_id)["state"] is OrderState.CANCELLED
+    entry_snapshot = atm_order(intent.entry, "vendor-entry", None, state="Filled", filled=1)
+    entry_snapshot["average_fill_price"] = "5000.50"
+    snapshot_payload = native_snapshot(high_water=8)
+    snapshot_payload["orders"] = [entry_snapshot, stop_cancelled, target_filled]
+    snapshot_payload["executions"] = [entry_fill, target_fill]
+    snapshot = validate_snapshot(
+        snapshot_payload,
+        expected_account=ACCOUNT,
+        expected_instrument=INSTRUMENT,
+    )
+    owned = _owned_native_snapshot(store, snapshot, ACCOUNT, INSTRUMENT)
+    assert len(owned.orders) == 3
+    assert store.apply_snapshot(owned) is SnapshotResult.APPLIED
+    assert AccountFirstReconciler(store).reconcile(snapshot, NOW).status.value == "clean"
+    before = store.canonical_state()
+    store.close()
+
+    recovered = ExecutionStore(path)
+    for frame in frames:
+        assert apply_frame(recovered, frame) == (False, "projected")
+    assert recovered.canonical_state() == before
+
+
+def open_atm_position(store, *, side=Side.BUY):
+    intent = atm_fixture(store, side=side)
+    entry_fill = atm_execution(intent.entry, "vendor-entry", "execution-entry")
+    frames = (
+        native_frame("order_event", 1, atm_order(intent.entry, "vendor-entry", None)),
+        native_frame("execution_event", 2, entry_fill),
+        native_frame(
+            "order_event", 3, atm_order(intent.entry, "vendor-entry", None, state="Filled", filled=1)
+        ),
+        native_frame("order_event", 4, atm_order(intent.stop, "vendor-stop", "native-oco-open")),
+        native_frame("order_event", 5, atm_order(intent.target, "vendor-target", "native-oco-open")),
+    )
+    for frame in frames:
+        assert apply_frame(store, frame) == (True, "projected")
+    return intent, frames, entry_fill
+
+
+@pytest.mark.parametrize(
+    ("side", "expected_position"),
+    [(Side.BUY, 1), (Side.SELL, -1)],
+)
+def test_atm_open_position_recovers_working_children_and_reconciles_clean(
+    tmp_path: Path,
+    side: Side,
+    expected_position: int,
+) -> None:
+    path = tmp_path / "atm-open-recovery.db"
+    store = ExecutionStore(path)
+    intent, frames, entry_fill = open_atm_position(store, side=side)
+    store.close()
+
+    recovered = ExecutionStore(path)
+    assert recovered.get_position(ACCOUNT, INSTRUMENT) == expected_position
+    assert recovered.native_atm_oco(intent.intent_id) == "native-oco-open"
+    snapshot_payload = native_snapshot(high_water=5)
+    snapshot_payload["position"] = {
+        "signed_quantity": expected_position,
+        "average_price": "5000.25",
+    }
+    snapshot_payload["orders"] = [
+        atm_order(intent.entry, "vendor-entry", None, state="Filled", filled=1),
+        atm_order(intent.stop, "vendor-stop", "native-oco-open"),
+        atm_order(intent.target, "vendor-target", "native-oco-open"),
+    ]
+    snapshot_payload["executions"] = [entry_fill]
+    snapshot = validate_snapshot(
+        snapshot_payload,
+        expected_account=ACCOUNT,
+        expected_instrument=INSTRUMENT,
+    )
+    owned = _owned_native_snapshot(recovered, snapshot, ACCOUNT, INSTRUMENT)
+    assert len(owned.orders) == 3
+    assert recovered.apply_snapshot(owned) is SnapshotResult.APPLIED
+    report = AccountFirstReconciler(recovered).reconcile(snapshot, NOW)
+    assert report.status.value == "clean"
+    assert report.reasons == ()
+    before = recovered.canonical_state()
+
+    for frame in frames:
+        assert apply_frame(recovered, frame) == (False, "projected")
+    assert recovered.canonical_state() == before
+    assert recovered.get_position_average_price(ACCOUNT, INSTRUMENT) == Decimal("5000.25")
+
+
+def test_atm_open_recovery_missing_working_child_pauses_account_audit(tmp_path: Path) -> None:
+    path = tmp_path / "atm-missing-child.db"
+    store = ExecutionStore(path)
+    intent, _, entry_fill = open_atm_position(store)
+    store.close()
+
+    recovered = ExecutionStore(path)
+    snapshot_payload = native_snapshot(high_water=5)
+    snapshot_payload["position"] = {"signed_quantity": 1, "average_price": "5000.25"}
+    snapshot_payload["orders"] = [
+        atm_order(intent.entry, "vendor-entry", None, state="Filled", filled=1),
+        atm_order(intent.stop, "vendor-stop", "native-oco-open"),
+    ]
+    snapshot_payload["executions"] = [entry_fill]
+    snapshot = validate_snapshot(
+        snapshot_payload,
+        expected_account=ACCOUNT,
+        expected_instrument=INSTRUMENT,
+    )
+    owned = _owned_native_snapshot(recovered, snapshot, ACCOUNT, INSTRUMENT)
+    assert len(owned.orders) == 2
+
+    assert recovered.apply_snapshot(owned) is SnapshotResult.APPLIED
+    report = AccountFirstReconciler(recovered).reconcile(snapshot, NOW)
+    assert report.status.value == "mismatch"
+    assert "owned_order_missing" in report.reasons
+    assert recovered.is_paused()
+    assert recovered.get_order_projection(intent.target.client_order_id)["state"] is OrderState.WORKING
+    assert recovered.get_position(ACCOUNT, INSTRUMENT) == 1
+    assert recovered.last_snapshot() == 5
 
 
 def test_atm_child_requires_filled_terms_valid_entry() -> None:

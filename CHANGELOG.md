@@ -4,6 +4,20 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+### Added
+
+- Add short-side native ATM lifecycle coverage for `SellShort`/`BuyToCover`, fill-aligned exits, shared OCO, sibling cancellation, clean snapshot audits, and exact restart replay.
+- Add long/short open-position recovery coverage with working children and a missing-child audit case that preserves projections while latching `owned_order_missing`.
+- Document controlled read-only installed verification of quantity-one long ATM entries, fill-aligned children, owned stop-first and target-first executions, OCO sibling cancellation, flat recovery, listener restart, and exact original-envelope replay. An abrupt Python restart recovered genuine open-position downtime events. These limited smokes do not establish production readiness or enable routing.
+
+### Fixed
+
+- Reject execution databases outside the locked journal directory so separate journal locks cannot share one SQLite ledger.
+- Preserve disconnect/protocol-failure pauses raised during the initial account-first pending baseline instead of allowing a later clean poll to clear them.
+- Use execution-derived signed positions in owned native snapshots so delayed non-atomic vendor position changes cannot conflict with an unchanged high-water; vendor position and average-price checks remain in the separate account audit.
+
 ## [0.1.2] - 2026-12-05
 
 ### Added

@@ -1,6 +1,6 @@
 [project]
 name = "daytrader-bot"
-version = "0.1.2"
+version = "0.1.3"
 description = "Early-stage event-driven MNQ research and paper-execution infrastructure"
 readme = "README.md"
 requires-python = ">=3.12"

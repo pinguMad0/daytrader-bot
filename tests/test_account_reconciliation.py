@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from daytrader.account_reconciliation import (
+    ACCOUNT_FIRST_DISCONNECTED,
     ACCOUNT_FIRST_PENDING,
+    ACCOUNT_FIRST_PROTOCOL_FAILURE,
     AccountFirstReconciler,
     AccountObservationStatus,
 )
@@ -134,6 +136,28 @@ def test_flat_empty_account_establishes_clean_baseline() -> None:
     observations = store.canonical_state()["account_observations"]
     assert len(observations) == 1
     assert observations[0]["status"] == "clean"
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_reason"),
+    [
+        ("block_disconnect", ACCOUNT_FIRST_DISCONNECTED),
+        ("block_protocol_failure", ACCOUNT_FIRST_PROTOCOL_FAILURE),
+    ],
+)
+def test_initial_pending_does_not_mask_transport_failure(
+    method: str,
+    expected_reason: str,
+) -> None:
+    store = ExecutionStore(":memory:")
+    reconciler = AccountFirstReconciler(store)
+    assert store.pause_reason == ACCOUNT_FIRST_PENDING
+
+    getattr(reconciler, method)()
+    report = reconciler.reconcile(rpc_snapshot(raw_snapshot()), NOW)
+
+    assert report.status is AccountObservationStatus.CLEAN
+    assert store.pause_reason == expected_reason
 
 
 def test_position_mismatch_persists_after_a_later_clean_poll() -> None:

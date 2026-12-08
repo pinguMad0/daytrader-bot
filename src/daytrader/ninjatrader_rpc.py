@@ -1106,7 +1106,11 @@ def _owned_native_snapshot(
             and native_order_terms_match(_order_with_bound_atm_oco(store, owned), vendor)
         ):
             owned_orders.append(order)
-    return replace(snapshot.snapshot, orders=tuple(owned_orders))
+    return replace(
+        snapshot.snapshot,
+        signed_position=store.get_position(account, instrument),
+        orders=tuple(owned_orders),
+    )
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -1251,6 +1255,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.run_epoch <= 0 or args.count < 0:
         parser.error("--run-epoch must be positive and --count cannot be negative")
+    execution_db = (args.execution_db or args.journal_dir / "execution.db").resolve()
+    if execution_db.parent != args.journal_dir.resolve():
+        parser.error("--execution-db must be directly inside --journal-dir")
     with SingleWriterLock(args.journal_dir / "writer.lock"):
         _run(args)
 
