@@ -85,6 +85,26 @@ def test_valid_quote_is_normalized_and_both_journals_are_written(tmp_path: Path)
     assert normalized[0]["bid"] == "25839.25"
 
 
+def test_configured_vendor_instrument_maps_to_canonical_contract(tmp_path: Path) -> None:
+    feed = FeedIngestor(tmp_path, vendor_instrument="MNQ 12-26")
+
+    quote = feed.process_datagram(encoded(packet(instrument="MNQ 12-26")), received_at())
+
+    assert quote is not None
+    assert feed.healthy is True
+    normalized = journal_events(tmp_path / "normalized.jsonl")
+    assert normalized[0]["source_instrument"] == "MNQ DEC26"
+    assert normalized[0]["cme_code"] == "MNQZ6"
+
+
+def test_unconfigured_vendor_instrument_is_rejected(tmp_path: Path) -> None:
+    feed = ingestor(tmp_path)
+
+    assert feed.process_datagram(encoded(packet(instrument="MNQ 12-26")), received_at()) is None
+    assert feed.healthy is False
+    assert feed.last_reject_reason == "unsupported futures contract: MNQ 12-26"
+
+
 def test_holiday_calendar_reaches_normalized_feed_metadata(tmp_path: Path) -> None:
     feed = ingestor(tmp_path)
     halt_local = datetime(2026, 11, 26, 14, 0, tzinfo=EASTERN)
@@ -241,7 +261,7 @@ def test_invalid_instrument_and_off_grid_prices_fail_closed(tmp_path: Path) -> N
 def test_unregistered_contract_is_rejected(tmp_path: Path) -> None:
     feed = ingestor(tmp_path)
 
-    assert feed.process_datagram(encoded(packet(instrument="MNQ MAR27")), received_at()) is None
+    assert feed.process_datagram(encoded(packet(instrument="MNQ JUN27")), received_at()) is None
     assert feed.healthy is False
     health = journal_events(tmp_path / "health.jsonl")
     assert any("unsupported futures contract" in str(event.get("reason")) for event in health)

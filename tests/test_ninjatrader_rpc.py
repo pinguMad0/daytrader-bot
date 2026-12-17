@@ -315,6 +315,30 @@ def test_observer_failure_prevents_snapshot_acknowledgement(
     assert acknowledgements == []
 
 
+def test_receive_started_runs_before_snapshot_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = []
+    server = NamedPipeSnapshotServer(
+        ACCOUNT,
+        INSTRUMENT,
+        tmp_path,
+        observer=lambda snapshot, received: events.append("observer"),
+        receive_started=lambda: events.append("started"),
+    )
+    server._handle = object()
+    server._ingestor = SnapshotIngestor(tmp_path, ACCOUNT, INSTRUMENT, "pipe-session", 1)
+
+    class Reader:
+        def read(self) -> dict[str, object]:
+            return snapshot(session="pipe-session")
+
+    server._reader = Reader()
+    monkeypatch.setattr(server, "_write_json", lambda payload: None)
+    server.receive(NOW)
+    assert events == ["started", "observer"]
+
+
 def test_cli_rejects_execution_db_outside_journal_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

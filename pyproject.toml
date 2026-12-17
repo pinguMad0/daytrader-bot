@@ -19,7 +19,13 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = ["tzdata>=2025.2", "pywin32>=311; platform_system == 'Windows'"]
+dependencies = [
+    "tzdata>=2025.2",
+    "pywin32>=311; platform_system == 'Windows'",
+    "pyarrow>=26.0.1",
+    "torch>=2.15.0",
+    "numpy>=2.5.5",
+]
 
 [project.urls]
 Homepage = "https://github.com/pinguMad0/daytrader-bot"

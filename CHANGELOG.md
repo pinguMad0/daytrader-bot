@@ -4,6 +4,22 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
+### Added
+
+- Add streaming MNQ market-by-order Parquet ingestion with strict schema/tick validation, Decimal normalization, queue-aware order-book reconstruction, and bounded replay. Raw and generated datasets remain private.
+- Add causal packet-complete MBO features, chronological partitions, train-only normalization, a real PyTorch temporal transformer, and a small training smoke. This verifies training mechanics only and is not evidence of a profitable edge.
+- Add append-only execution-gate history and atomic two-phase operator rearm with fresh native evidence, exact interactive digest approval, single-use expiry, disconnect/restart aborts, and legacy-history preservation.
+- Wire deterministic native lifecycle/baseline tracking, cancellation-only freshness watchdog, and bounded interruptible reconnect backoff into the RPC listener; operating-system supervision remains unimplemented.
+- Add strict quantity-one Limit-entry command/probe validation, scripted timeout/crash/duplicate failure injection, and persistent acknowledgement/UNKNOWN recovery without automatic rearm.
+- Add transactional raw command-frame and exact adapter-receipt persistence, real-pipe command transport, and full-stack timeout/late-fill/acknowledgement-commit failure coverage.
+- Add a separate opt-in NinjaTrader command AddOn with probe support and all routing switches disabled by default. The maintained `CreateOrder` overload compiles cleanly against installed assemblies, and a probe-only installed smoke passed without order creation, submission, or a receipt journal.
+- Add an operational command supervisor with single-use command-bound approvals, atomic consumption, restart aborts, fresh native/quote/session/exposure/risk gates, and real-pipe dispatch verification. Approval alone does not enable routing.
+- Integrate native reconciliation, loopback UDP quotes, and command transport in one single-writer runtime with actual session/config fencing and disconnect-pause enforcement. End-to-end tests cover one approved dispatch, wrong-hash rejection, and reconnect-without-rearm.
+- Record stage-specific command AddOn transport and submit diagnostics in a private error journal without including command payloads.
+- Translate command-pipe EOF into a consistent `UNKNOWN` outcome and reconnect the live runtime only for an idempotent recovery probe, without resubmission. Run order creation and ATM startup through NinjaTrader's dispatcher.
+- Parse quoted canonical decimal prices correctly in the command AddOn while retaining unquoted numeric JSON compatibility, with an installed compile-and-execute regression harness.
+- Complete one controlled quantity-one MAR27 simulation command with a 26800 hard cap, entry fill at 26777, fill-aligned ATM protection, target exit at 26827, automatic stop cancellation, flat clean reconciliation, and exact idempotent replay through native event 20.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

@@ -1,0 +1,11 @@
+{
+  "account": "YOUR_SIM_ACCOUNT",
+  "instrument": "MNQ MAR27",
+  "vendor_instrument": "MNQ 03-27",
+  "pipe_name": "daytrader-command",
+  "atm_template": "Fixture-200T",
+  "run_epoch": 1,
+  "enabled": false,
+  "allow_order_routing": false,
+  "operator_armed": false
+}

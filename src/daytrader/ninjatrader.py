@@ -109,10 +109,14 @@ class FeedIngestor:
         heartbeat_timeout: timedelta = timedelta(seconds=5),
         contracts: ContractRegistry = CME_MNQ_CONTRACTS,
         calendar: SessionCalendar = CME_EQUITY_INDEX_CALENDAR,
+        vendor_instrument: str | None = None,
+        canonical_instrument: str = "MNQ DEC26",
     ) -> None:
         if heartbeat_timeout <= timedelta(0):
             raise ValueError("heartbeat_timeout must be positive")
         self.instrument = instrument
+        self.vendor_instrument = vendor_instrument
+        self.canonical_instrument = canonical_instrument
         self.heartbeat_timeout = heartbeat_timeout
         self.contracts = contracts
         self.calendar = calendar
@@ -122,11 +126,13 @@ class FeedIngestor:
         self.last_sequence: int | None = None
         self.last_packet_at: datetime | None = None
         self.last_quote_at: datetime | None = None
+        self.last_reject_reason: str | None = None
         self._raw_journal = JsonlJournal(journal_directory / "raw.jsonl")
         self._normalized_journal = JsonlJournal(journal_directory / "normalized.jsonl")
         self._health_journal = JsonlJournal(journal_directory / "health.jsonl")
 
     def _reject(self, reason: str, received_time: datetime) -> None:
+        self.last_reject_reason = reason
         self.connected = False
         self.healthy = False
         self._health_journal.append("feed_rejected", reason=reason, time=received_time)
@@ -155,7 +161,10 @@ class FeedIngestor:
         self._raw_journal.append("ninjatrader_event", received_time=received_time, event=payload)
         try:
             session_id, event_type = _validate_envelope(payload, self.instrument)
-            contract = self.contracts.resolve(_required_text(payload, "instrument"), as_of=received_time)
+            source_instrument = _required_text(payload, "instrument")
+            if self.vendor_instrument is not None and source_instrument == self.vendor_instrument:
+                source_instrument = self.canonical_instrument
+            contract = self.contracts.resolve(source_instrument, as_of=received_time)
         except ValueError as exc:
             self._reject(str(exc), received_time)
             return None

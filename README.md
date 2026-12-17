@@ -7,13 +7,13 @@
 Event-driven infrastructure for MNQ (Micro E-mini Nasdaq-100 futures) research, deterministic replay, local paper execution, and read-only NinjaTrader reconciliation.
 
 > [!WARNING]
-> **Development status: v0.1.3 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, neural network, NinjaTrader order adapter, broker-hosted paper-order adapter, or live-order support. Runtime verification orders are manual only.
+> **Development status: v0.1.3 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, trained neural network, production-enabled order adapter, or live-order support. Earlier runtime verification orders were manual; one separately approved quantity-one NinjaTrader simulation command has now completed an entry, protected target exit, OCO cancellation, and exact replay. All command switches are disabled again.
 
-NinjaTrader integration is read-only. Synthetic fixtures and local paper execution are test infrastructure, not evidence of a profitable edge.
+Market-data and reconciliation integrations are read-only. Command routing is opt-in and limited to separately approved simulation fixtures. Synthetic fixtures and local paper execution are test infrastructure, not evidence of a profitable edge.
 
 ## Project status
 
-Implemented components provide testable foundations for deterministic replay, local paper execution, and read-only reconciliation. Important capabilities remain unimplemented, including continuous production orchestration, complete downtime recovery, deliberate operator rearm, and every form of order routing. A limited installed stop-first ATM/OCO smoke does not establish general hosted-protection readiness.
+Implemented components provide testable foundations for deterministic replay, local paper execution, read-only reconciliation, and deterministic command transport. Important capabilities remain unimplemented, including operating-system production supervision, complete downtime recovery, and production-enabled order routing. The controlled simulation fixture does not establish general hosted-protection readiness, command-adapter safety for other flows, or live-routing readiness.
 
 See the [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [security policy](SECURITY.md) for current conventions and boundaries.
 
@@ -35,9 +35,18 @@ See the [changelog](CHANGELOG.md), [contribution guide](CONTRIBUTING.md), and [s
 - Bidirectional vendor order-binding checks and fail-closed limit-price/dual-exit safeguards that preserve actual exposure
 - Optional native ATM templates with fill-aligned exit prices and durable shared-OCO correlation after a terms-valid filled entry
 - Long/short lifecycle, open-position recovery, missing-child audit, and exact restart-replay regression coverage
+- Append-only gate history and one-shot interactive operator rearm with fresh native evidence, exact digest approval, and disconnect/restart invalidation
+- Native baseline/freshness tracking, cancellation-only watchdog, and bounded interruptible reconnect backoff
+- Deterministic quantity-one Limit-entry command/probe validation and persistent acknowledgement/UNKNOWN recovery without automatic rearm
+- Separate current-user command pipe, raw-frame/receipt persistence, and real-pipe recovery tests
+- Single-use command approvals with atomic consumption and fresh native/quote/session/exposure/risk gates before dispatch
+- Single-writer live runtime integrating native reconciliation, loopback UDP quotes, and command transport with disconnect-pause enforcement
+- Opt-in command AddOn with one controlled quantity-one simulation entry, fill-aligned ATM protection, target exit, OCO cancellation, and exact replay; all execution switches disabled again
+- Streaming MNQ market-by-order Parquet ingestion with per-contract filtering, tick-grid and Decimal normalization, queue-aware order-book reconstruction, and bounded replay reports
+- Causal MBO feature windows with chronological train/validation/test partitions, train-only normalization, and a real PyTorch transformer training smoke path
 - Controlled read-only installed verification of a quantity-one long ATM entry, fill-aligned children, owned stop execution, OCO sibling cancellation, flat recovery, listener restart, and exact original-envelope replay
 
-Runtime journals, account configuration, research data, and execution databases are intentionally absent. A fresh clone contains only source, tests, synthetic examples, and placeholder configuration.
+Runtime journals, account configuration, research data, licensed market data, generated datasets, checkpoints, evaluation artifacts, and execution databases are intentionally absent. A fresh clone contains only source, tests, synthetic examples, data documentation, and placeholder configuration.
 
 ## Requirements
 
@@ -64,6 +73,15 @@ uv run python -m daytrader examples/mnq_quotes.jsonl examples/long_bracket.json
 ```
 
 Replay output is written beneath the ignored `runtime/` directory. The example quantities, prices, commissions, and results are fixtures only.
+
+For an optional local market-data smoke, supply your own separately licensed MBO Parquet file and run:
+
+```bash
+uv run python -m daytrader.mbo data/raw/mnq/mnq-mbo-2025-04-07-week.parquet --symbol MNQM5 --max-events 100000
+uv run python -m daytrader.training.smoke data/raw/mnq/mnq-mbo-2025-04-07-week.parquet --symbol MNQM5 --max-events 100000 --epochs 5
+```
+
+These commands exercise order-book reconstruction and causal training mechanics only; they are not strategy results or evidence of a profitable edge. Raw and generated datasets remain local and ignored by Git. See [the data guide](data/README.md) for provenance and storage rules. Ordinary tests do not require the licensed dataset.
 
 ## Read-only NinjaTrader feed
 
@@ -95,7 +113,7 @@ The reconciliation listener supports:
 - Native snapshot `event_high_water` values independent of poll sequences
 - Persistent blocked evidence for foreign, unknown, duplicate, or terms-mismatched activity
 
-All snapshots remain explicitly `atomic: false`. High-water reconciliation does not prove vendor-side snapshot atomicity, complete downtime history, or readiness to arm execution. Continuous orchestration, deliberate operator rearm, and order routing are not implemented.
+All snapshots remain explicitly `atomic: false`. High-water reconciliation does not prove vendor-side snapshot atomicity, complete downtime history, or readiness to arm execution. Production command supervision, automatic retry/rearm, and live routing are not implemented; the controlled simulation fixture is not general routing availability.
 
 ## Runtime and privacy boundaries
 

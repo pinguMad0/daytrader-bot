@@ -8,13 +8,13 @@ Only the latest public `main` branch and the most recent tagged release are revi
 
 ## Current security boundary
 
-- NinjaTrader integrations are read-only; no live-order adapter is included.
+- NinjaTrader reconciliation remains read-only. One separately approved quantity-one simulation command completed an entry, protected target exit, OCO cancellation, and exact replay. All command switches are disabled again; no production-enabled or live-order adapter is included.
 - Local paper execution and deterministic fake adapters are test infrastructure, not broker evidence.
 - The quote feed is loopback-only UDP. The reconciliation pipe is restricted to the current Windows user and uses bounded, cancellable I/O.
 - NinjaTrader collections are not assumed to provide atomic account snapshots. Owned native snapshots use execution-derived positions while vendor position/average values remain separate audit evidence. Reconciliation failures, incomplete history, ambiguous ownership, foreign activity, and stale data must fail closed. Initial pending status cannot mask disconnect/protocol failures, and execution databases must remain directly inside the locked journal directory.
-- Native replay compares original envelopes and dispositions, altered same-ID content is rejected, and ATM alignment/pause changes must remain inside the surrounding execution transaction.
-- Risk controls and execution projections are deterministic and outside model/LLM control.
-- Runtime journals, execution databases, account aliases, local AddOn configuration, and credentials are private local inputs and must never be committed.
+- Native replay compares original envelopes and dispositions, altered same-ID content is rejected, and ATM alignment/pause changes must remain inside the surrounding execution transaction. Pause/rearm history is append-only, and operator rearm requires fresh eligible native evidence plus exact single-use approval.
+- Risk controls and execution projections are deterministic and outside model/LLM control. Command dispatch requires single-use approval plus fresh native, quote, session, exposure, identity, and risk gates in the same transaction. Live runtime keeps SQLite writes on one main thread and preserves disconnect pauses after reconnect.
+- Runtime journals, execution databases, account aliases, local AddOn configuration, credentials, licensed market data, generated datasets, checkpoints, and evaluation artifacts are private local inputs and must never be committed. Model training mechanics are not evidence of a profitable edge or authorization for model-controlled dispatch.
 - Dependencies and GitHub Actions are additional trust boundaries. Review updates rather than assuming upstream code is safe.
 
 This repository does not provide a profitability guarantee, complete exchange simulation, production readiness, or a secure live-trading environment.

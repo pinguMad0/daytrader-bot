@@ -10,6 +10,8 @@ dist/
 .env.*
 !.env.example
 runtime/
+data/*
+!data/README.md
 results/
 research/
 analysis/
@@ -28,5 +30,9 @@ release/
 !examples/long_bracket.json
 !examples/mnq_quotes.jsonl
 !ninjatrader/DaytraderReconciliationAddOn.example.json
+!ninjatrader/DaytraderCommandAddOn.example.json
 **/DaytraderReconciliationAddOn.json
 **/DaytraderReconciliationAddOn.events.jsonl
+**/DaytraderCommandAddOn.json
+**/DaytraderCommandAddOn.receipts.jsonl
+**/DaytraderCommandAddOn.errors.jsonl

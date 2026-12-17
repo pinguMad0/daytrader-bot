@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
@@ -25,6 +26,10 @@ from daytrader.execution import (
 from daytrader.models import Side
 
 
+class RearmCandidateStateError(ValueError):
+    """The requested operator-rearm candidate is missing or no longer pending."""
+
+
 class ExecutionStore:
     """Transactional intent/event store with execution-derived positions."""
 
@@ -40,6 +45,9 @@ class ExecutionStore:
         self._create_schema()
 
     def _create_schema(self) -> None:
+        history_exists = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'execution_gate_history'"
+        ).fetchone()
         with self._connection:
             self._connection.executescript(
                 """
@@ -59,6 +67,37 @@ class ExecutionStore:
                     receipt_epoch INTEGER,
                     state TEXT NOT NULL,
                     FOREIGN KEY (intent_id) REFERENCES intents(intent_id)
+                );
+                CREATE TABLE IF NOT EXISTS command_frames (
+                    frame_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    command_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    received_time TEXT NOT NULL,
+                    FOREIGN KEY (command_id) REFERENCES commands(command_id),
+                    UNIQUE(command_id, direction, payload_hash)
+                );
+                CREATE TABLE IF NOT EXISTS adapter_receipts (
+                    command_id TEXT PRIMARY KEY,
+                    payload_hash TEXT NOT NULL,
+                    account_alias TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    run_epoch INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    received_time TEXT NOT NULL,
+                    FOREIGN KEY (command_id) REFERENCES commands(command_id)
+                );
+                CREATE TABLE IF NOT EXISTS command_approvals (
+                    digest TEXT PRIMARY KEY,
+                    command_id TEXT NOT NULL,
+                    run_identity TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    issued_time TEXT NOT NULL,
+                    expires_time TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    transition_time TEXT,
+                    FOREIGN KEY (command_id) REFERENCES commands(command_id)
                 );
                 CREATE TABLE IF NOT EXISTS orders (
                     client_order_id TEXT PRIMARY KEY,
@@ -121,11 +160,42 @@ class ExecutionStore:
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     reason TEXT
                 );
+                CREATE TABLE IF NOT EXISTS execution_gate_history (
+                    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    occurred_time TEXT,
+                    payload_hash TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS operator_rearm_candidates (
+                    digest TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    run_identity TEXT NOT NULL,
+                    requested_time TEXT NOT NULL,
+                    expires_time TEXT NOT NULL,
+                    transition_time TEXT
+                );
                 INSERT OR IGNORE INTO metadata(key, value) VALUES ('last_sequence', '0');
                 INSERT OR IGNORE INTO metadata(key, value) VALUES ('last_snapshot', '-1');
+                INSERT OR IGNORE INTO metadata(key, value) VALUES ('evidence_revision', '0');
                 INSERT OR IGNORE INTO pause_state(id, reason) VALUES (1, NULL);
                 """
             )
+        if history_exists is None:
+            legacy_reason = self.pause_reason
+            if legacy_reason is not None:
+                with self._connection:
+                    self._append_gate_history(
+                        "legacy_pause",
+                        {
+                            "reason": legacy_reason,
+                            "history_complete": False,
+                            "transitions_reconstructed": False,
+                        },
+                        None,
+                    )
+        self._abort_restart_candidates()
 
     def bind_native_stream(self, stream_id: str, account_alias: str, instrument: str) -> None:
         if not stream_id.strip() or not account_alias or not instrument:
@@ -256,7 +326,189 @@ class ExecutionStore:
                 (IntentState.DISPATCH_PENDING.value, command.intent_id),
             )
 
-    def mark_dispatching(self, command_id: str) -> None:
+    def _insert_command_frame(
+        self,
+        command_id: str,
+        direction: str,
+        frame: dict[str, object],
+        received_time: datetime | None,
+    ) -> None:
+        if direction not in {"submit", "submit_receipt", "probe", "probe_result"}:
+            raise ValueError("unsupported command frame direction")
+        canonical = canonical_json(frame)
+        self._connection.execute(
+            "INSERT OR IGNORE INTO command_frames("
+            "command_id, direction, payload_hash, payload, received_time"
+            ") VALUES (?, ?, ?, ?, ?)",
+            (command_id, direction, payload_hash(canonical), canonical, self._gate_time(received_time)),
+        )
+        self._touch_evidence()
+
+    def record_command_frame(
+        self,
+        command_id: str,
+        direction: str,
+        frame: dict[str, object],
+        received_time: datetime | None = None,
+    ) -> None:
+        with self._connection:
+            if (
+                self._connection.execute(
+                    "SELECT 1 FROM commands WHERE command_id = ?", (command_id,)
+                ).fetchone()
+                is None
+            ):
+                raise ValueError("command frame requires a persisted command")
+            self._insert_command_frame(command_id, direction, frame, received_time)
+
+    def command_frame_history(self, command_id: str) -> list[dict[str, object]]:
+        rows = self._connection.execute(
+            "SELECT frame_sequence, command_id, direction, payload_hash, payload, received_time "
+            "FROM command_frames WHERE command_id = ? ORDER BY frame_sequence",
+            (command_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _record_adapter_receipt(
+        self,
+        command_id: str,
+        frame: dict[str, object],
+        received_time: datetime | None,
+    ) -> None:
+        command = self._connection.execute(
+            "SELECT payload_hash, run_epoch FROM commands WHERE command_id = ?", (command_id,)
+        ).fetchone()
+        order = self._connection.execute(
+            "SELECT payload FROM orders WHERE client_order_id = "
+            "(SELECT client_order_id FROM commands WHERE command_id = ?)",
+            (command_id,),
+        ).fetchone()
+        if command is None or order is None:
+            raise ValueError("adapter receipt requires persisted command and order")
+        order_payload = json.loads(order["payload"])
+        if (
+            frame.get("command_id") != command_id
+            or frame.get("payload_hash") != command["payload_hash"]
+            or frame.get("run_epoch") != int(command["run_epoch"])
+            or frame.get("account_alias") != order_payload["account_alias"]
+            or frame.get("instrument") != order_payload["instrument"]
+        ):
+            raise ValueError("adapter receipt does not match persisted command/order identity")
+        canonical = canonical_json(frame)
+        self._connection.execute(
+            "INSERT INTO adapter_receipts("
+            "command_id, payload_hash, account_alias, instrument, run_epoch, payload, received_time"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                command_id,
+                command["payload_hash"],
+                order_payload["account_alias"],
+                order_payload["instrument"],
+                command["run_epoch"],
+                canonical,
+                self._gate_time(received_time),
+            ),
+        )
+
+    def adapter_receipt(self, command_id: str) -> dict[str, object] | None:
+        row = self._connection.execute(
+            "SELECT command_id, payload_hash, account_alias, instrument, run_epoch, payload, received_time "
+            "FROM adapter_receipts WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def issue_command_approval(
+        self,
+        command_id: str,
+        run_identity: str,
+        config_hash: str,
+        issued_time: datetime,
+        expires_time: datetime,
+    ) -> str:
+        issued = self._gate_time(issued_time)
+        expires = self._gate_time(expires_time)
+        if datetime.fromisoformat(expires) <= datetime.fromisoformat(issued):
+            raise ValueError("command approval expiry must follow its issue time")
+        command = self._connection.execute(
+            "SELECT payload, payload_hash FROM commands WHERE command_id = ?", (command_id,)
+        ).fetchone()
+        if command is None:
+            raise ValueError("command approval requires a persisted command")
+        payload = canonical_json(
+            {
+                "command_id": command_id,
+                "payload_hash": command["payload_hash"],
+                "run_identity": run_identity,
+                "config_hash": config_hash,
+                "issued_time": issued,
+                "expires_time": expires,
+            }
+        )
+        digest = payload_hash(payload)
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO command_approvals("
+                "digest, command_id, run_identity, config_hash, issued_time, expires_time, state"
+                ") VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                (digest, command_id, run_identity, config_hash, issued, expires),
+            )
+            self._append_gate_history(
+                "command_approval_issue",
+                {"digest": digest, "command_id": command_id, "run_identity": run_identity},
+                issued_time,
+            )
+        return digest
+
+    def abort_command_approvals(self, reason: str, occurred_time: datetime | None = None) -> None:
+        if not reason.strip():
+            raise ValueError("command approval abort reason is required")
+        rows = self._connection.execute(
+            "SELECT digest, command_id, run_identity FROM command_approvals WHERE state = 'pending'"
+        ).fetchall()
+        with self._connection:
+            for row in rows:
+                transition = self._gate_time(occurred_time)
+                self._connection.execute(
+                    "UPDATE command_approvals SET state = 'aborted', transition_time = ? "
+                    "WHERE digest = ? AND state = 'pending'",
+                    (transition, row["digest"]),
+                )
+                self._append_gate_history(
+                    "command_approval_abort",
+                    {
+                        "digest": row["digest"],
+                        "command_id": row["command_id"],
+                        "run_identity": row["run_identity"],
+                        "reason": reason,
+                    },
+                    occurred_time,
+                )
+
+    def command_approvals(self, command_id: str | None = None) -> list[dict[str, object]]:
+        if command_id is None:
+            rows = self._connection.execute(
+                "SELECT digest, command_id, run_identity, config_hash, issued_time, expires_time, "
+                "state, transition_time "
+                "FROM command_approvals ORDER BY issued_time, digest"
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                "SELECT digest, command_id, run_identity, config_hash, issued_time, expires_time, "
+                "state, transition_time "
+                "FROM command_approvals WHERE command_id = ? ORDER BY issued_time, digest",
+                (command_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_dispatching(
+        self,
+        command_id: str,
+        submit_frame: dict[str, object] | None = None,
+        received_time: datetime | None = None,
+        approval_digest: str | None = None,
+        validate: Callable[[], None] | None = None,
+    ) -> None:
         if self.is_paused():
             raise RuntimeError("cannot dispatch while execution is paused")
         with self._connection:
@@ -265,6 +517,36 @@ class ExecutionStore:
             ).fetchone()
             if row is None or CommandState(row["state"]) is not CommandState.PENDING:
                 raise ValueError("only a pending command can enter dispatching")
+            if approval_digest is not None:
+                approval = self._connection.execute(
+                    "SELECT command_id, expires_time, state FROM command_approvals WHERE digest = ?",
+                    (approval_digest,),
+                ).fetchone()
+                if (
+                    approval is None
+                    or approval["state"] != "pending"
+                    or approval["command_id"] != command_id
+                    or datetime.fromisoformat(approval["expires_time"])
+                    < datetime.fromisoformat(self._gate_time(received_time))
+                ):
+                    raise ValueError("command approval is missing, consumed, or expired")
+                if validate is not None:
+                    validate()
+                transition = self._gate_time(received_time)
+                changed = self._connection.execute(
+                    "UPDATE command_approvals SET state = 'consumed', transition_time = ? "
+                    "WHERE digest = ? AND state = 'pending'",
+                    (transition, approval_digest),
+                ).rowcount
+                if changed != 1:
+                    raise ValueError("command approval was already consumed")
+                self._append_gate_history(
+                    "command_approval_consume",
+                    {"digest": approval_digest, "command_id": command_id},
+                    received_time,
+                )
+            elif validate is not None:
+                validate()
             self._connection.execute(
                 "UPDATE commands SET state = ? WHERE command_id = ?",
                 (CommandState.DISPATCHING.value, command_id),
@@ -277,6 +559,8 @@ class ExecutionStore:
                 "UPDATE orders SET state = ? WHERE client_order_id = ?",
                 (OrderState.DISPATCHING.value, row["client_order_id"]),
             )
+            if submit_frame is not None:
+                self._insert_command_frame(command_id, "submit", submit_frame, received_time)
 
     def get_command(self, command_id: str) -> OrderCommand:
         row = self._connection.execute(
@@ -307,7 +591,13 @@ class ExecutionStore:
                 "UPDATE commands SET state = ? WHERE command_id = ?", (state.value, command_id)
             )
 
-    def mark_acknowledged(self, command_id: str, receipt_epoch: int) -> None:
+    def mark_acknowledged(
+        self,
+        command_id: str,
+        receipt_epoch: int,
+        receipt_frame: dict[str, object] | None = None,
+        received_time: datetime | None = None,
+    ) -> None:
         with self._connection:
             row = self._connection.execute(
                 "SELECT run_epoch, state FROM commands WHERE command_id = ?", (command_id,)
@@ -320,11 +610,20 @@ class ExecutionStore:
                 "UPDATE commands SET state = ?, receipt_epoch = ? WHERE command_id = ?",
                 (CommandState.ACKNOWLEDGED.value, receipt_epoch, command_id),
             )
+            if receipt_frame is not None:
+                self._record_adapter_receipt(command_id, receipt_frame, received_time)
+                self._insert_command_frame(command_id, "submit_receipt", receipt_frame, received_time)
 
     def mark_unknown(self, command_id: str) -> None:
         self._set_command_state(command_id, CommandState.DISPATCHING, CommandState.UNKNOWN)
 
-    def resolve_command(self, command_id: str, receipt_epoch: int) -> None:
+    def resolve_command(
+        self,
+        command_id: str,
+        receipt_epoch: int,
+        receipt_frame: dict[str, object] | None = None,
+        received_time: datetime | None = None,
+    ) -> None:
         with self._connection:
             row = self._connection.execute(
                 "SELECT run_epoch, state FROM commands WHERE command_id = ?", (command_id,)
@@ -340,6 +639,9 @@ class ExecutionStore:
                 "UPDATE commands SET state = ?, receipt_epoch = ? WHERE command_id = ?",
                 (CommandState.ACKNOWLEDGED.value, receipt_epoch, command_id),
             )
+            if receipt_frame is not None:
+                self._record_adapter_receipt(command_id, receipt_frame, received_time)
+                self._insert_command_frame(command_id, "submit_receipt", receipt_frame, received_time)
 
     def get_command_state(self, command_id: str) -> CommandState:
         row = self._connection.execute(
@@ -349,11 +651,74 @@ class ExecutionStore:
             raise ValueError("unknown command")
         return CommandState(row["state"])
 
+    @staticmethod
+    def _gate_time(value: datetime | None) -> str:
+        timestamp = value if value is not None else datetime.now(UTC)
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError("execution-gate history time must be timezone-aware")
+        return timestamp.astimezone(UTC).isoformat()
+
+    def _append_gate_history(
+        self,
+        event_type: str,
+        payload: dict[str, object],
+        occurred_time: datetime | None,
+    ) -> None:
+        canonical = canonical_json(payload)
+        self._connection.execute(
+            "INSERT INTO execution_gate_history(event_type, occurred_time, payload_hash, payload) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                event_type,
+                self._gate_time(occurred_time)
+                if occurred_time is not None or event_type != "legacy_pause"
+                else None,
+                payload_hash(canonical),
+                canonical,
+            ),
+        )
+
+    def _touch_evidence(self) -> None:
+        self._connection.execute(
+            "UPDATE metadata SET value = CAST(value AS INTEGER) + 1 WHERE key = 'evidence_revision'"
+        )
+
+    def evidence_revision(self) -> int:
+        row = self._connection.execute(
+            "SELECT value FROM metadata WHERE key = 'evidence_revision'"
+        ).fetchone()
+        return int(row["value"])
+
+    def _set_pause(
+        self,
+        reason: str | None,
+        *,
+        occurred_time: datetime | None = None,
+        source: str = "execution_store",
+        candidate_digest: str | None = None,
+    ) -> None:
+        previous = self.pause_reason
+        if reason is None and previous is None:
+            return
+        self._connection.execute("UPDATE pause_state SET reason = ? WHERE id = 1", (reason,))
+        self._touch_evidence()
+        payload: dict[str, object] = {
+            "previous_reason": previous,
+            "reason": reason,
+            "source": source,
+        }
+        if candidate_digest is not None:
+            payload["candidate_digest"] = candidate_digest
+        self._append_gate_history("pause" if reason is not None else "clear", payload, occurred_time)
+
     def pause(self, reason: str) -> None:
         if not reason.strip():
             raise ValueError("pause reason is required")
+        if self._connection.in_transaction:
+            self._set_pause(reason)
+            return
         with self._connection:
-            self._connection.execute("UPDATE pause_state SET reason = ? WHERE id = 1", (reason,))
+            self._set_pause(reason)
 
     @property
     def pause_reason(self) -> str | None:
@@ -364,8 +729,175 @@ class ExecutionStore:
         return self.pause_reason is not None
 
     def clear_pause(self) -> None:
+        if self._connection.in_transaction:
+            self._set_pause(None)
+            return
         with self._connection:
-            self._connection.execute("UPDATE pause_state SET reason = NULL WHERE id = 1")
+            self._set_pause(None)
+
+    def execution_gate_history(self) -> list[dict[str, object]]:
+        rows = self._connection.execute(
+            "SELECT history_id, event_type, occurred_time, payload_hash, payload "
+            "FROM execution_gate_history ORDER BY history_id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def prepare_rearm_candidate(
+        self,
+        candidate: dict[str, object],
+        *,
+        validate: Callable[[], None],
+    ) -> str:
+        canonical = canonical_json(candidate)
+        digest = payload_hash(canonical)
+        try:
+            with self._connection:
+                validate()
+                pending = self._connection.execute(
+                    "SELECT COUNT(*) AS count FROM operator_rearm_candidates WHERE state = 'pending'"
+                ).fetchone()["count"]
+                if pending:
+                    raise RearmCandidateStateError("another operator-rearm candidate is already pending")
+                self._connection.execute(
+                    "INSERT INTO operator_rearm_candidates("
+                    "digest, payload, state, run_identity, requested_time, expires_time"
+                    ") VALUES (?, ?, 'pending', ?, ?, ?)",
+                    (
+                        digest,
+                        canonical,
+                        candidate["run_identity"],
+                        candidate["requested_time"],
+                        candidate["expires_time"],
+                    ),
+                )
+                self._append_gate_history(
+                    "rearm_prepare",
+                    {"candidate_digest": digest, "candidate": candidate},
+                    None,
+                )
+            return digest
+        except Exception as exc:
+            with self._connection:
+                self._append_gate_history(
+                    "rearm_reject",
+                    {
+                        "candidate_digest": digest,
+                        "candidate": candidate,
+                        "reason": str(exc),
+                    },
+                    None,
+                )
+            raise
+
+    def apply_rearm_candidate(
+        self,
+        digest: str,
+        *,
+        approval_time: datetime,
+        run_identity: str,
+        validate: Callable[[dict[str, object]], None],
+    ) -> None:
+        if approval_time.tzinfo is None or approval_time.utcoffset() is None:
+            raise ValueError("rearm approval time must be timezone-aware")
+        try:
+            with self._connection:
+                row = self._connection.execute(
+                    "SELECT payload, run_identity, state FROM operator_rearm_candidates WHERE digest = ?",
+                    (digest,),
+                ).fetchone()
+                if row is None or row["state"] != "pending":
+                    raise RearmCandidateStateError("rearm candidate is missing or no longer pending")
+                if row["run_identity"] != run_identity:
+                    raise RearmCandidateStateError("rearm candidate belongs to a different ownership run")
+                candidate = json.loads(row["payload"])
+                validate(candidate)
+                changed = self._connection.execute(
+                    "UPDATE operator_rearm_candidates SET state = 'applied', transition_time = ? "
+                    "WHERE digest = ? AND state = 'pending'",
+                    (approval_time.astimezone(UTC).isoformat(), digest),
+                ).rowcount
+                if changed != 1:
+                    raise RearmCandidateStateError("rearm candidate was already consumed")
+                self._append_gate_history(
+                    "rearm_apply",
+                    {
+                        "candidate_digest": digest,
+                        "candidate": candidate,
+                        "operator_approval_time": self._gate_time(approval_time),
+                    },
+                    approval_time,
+                )
+                self._set_pause(
+                    None,
+                    occurred_time=approval_time,
+                    source="deliberate_operator_rearm",
+                    candidate_digest=digest,
+                )
+        except Exception as exc:
+            with self._connection:
+                current = self._connection.execute(
+                    "SELECT payload, state FROM operator_rearm_candidates WHERE digest = ?",
+                    (digest,),
+                ).fetchone()
+                if current is not None and current["state"] == "pending":
+                    self._connection.execute(
+                        "UPDATE operator_rearm_candidates SET state = 'aborted', transition_time = ? "
+                        "WHERE digest = ? AND state = 'pending'",
+                        (datetime.now(UTC).isoformat(), digest),
+                    )
+                self._append_gate_history(
+                    "rearm_abort",
+                    {
+                        "candidate_digest": digest,
+                        "candidate": json.loads(current["payload"]) if current is not None else None,
+                        "run_identity": run_identity,
+                        "reason": str(exc),
+                    },
+                    None,
+                )
+            raise
+
+    def operator_rearm_candidates(self) -> list[dict[str, object]]:
+        rows = self._connection.execute(
+            "SELECT digest, payload, state, run_identity, requested_time, expires_time, transition_time "
+            "FROM operator_rearm_candidates ORDER BY requested_time, digest"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def abort_operator_rearm_candidates(
+        self,
+        reason: str,
+        occurred_time: datetime | None = None,
+    ) -> None:
+        if not reason.strip():
+            raise ValueError("rearm abort reason is required")
+        rows = self._connection.execute(
+            "SELECT digest, payload, run_identity FROM operator_rearm_candidates WHERE state = 'pending'"
+        ).fetchall()
+        if not rows:
+            return
+        with self._connection:
+            for row in rows:
+                aborted_time = self._gate_time(occurred_time)
+                self._connection.execute(
+                    "UPDATE operator_rearm_candidates SET state = 'aborted', transition_time = ? "
+                    "WHERE digest = ? AND state = 'pending'",
+                    (aborted_time, row["digest"]),
+                )
+                self._append_gate_history(
+                    "rearm_abort",
+                    {
+                        "candidate_digest": row["digest"],
+                        "candidate": json.loads(row["payload"]),
+                        "run_identity": row["run_identity"],
+                        "reason": reason,
+                    },
+                    occurred_time,
+                )
+
+    def _abort_restart_candidates(self) -> None:
+        self.abort_operator_rearm_candidates("store restart")
+        self.abort_command_approvals("store restart")
 
     def last_sequence(self) -> int:
         row = self._connection.execute("SELECT value FROM metadata WHERE key = 'last_sequence'").fetchone()
@@ -391,6 +923,7 @@ class ExecutionStore:
         self._connection.execute(
             "UPDATE metadata SET value = ? WHERE key = 'last_sequence'", (str(sequence),)
         )
+        self._touch_evidence()
         return True
 
     def find_order(self, client_order_id: str) -> dict[str, object] | None:
@@ -550,10 +1083,7 @@ class ExecutionStore:
                 if not self._begin_event(f"blocked_{kind}", event_id, sequence, canonical):
                     return False
                 self._record_native_envelope(event_id, payload, f"blocked:{reason}")
-                self._connection.execute(
-                    "UPDATE pause_state SET reason = ? WHERE id = 1",
-                    (f"native event blocked: {reason}",),
-                )
+                self._set_pause(f"native event blocked: {reason}")
                 return True
         except Exception as exc:
             self.pause(f"blocked native event rejected: {exc}")
@@ -673,10 +1203,7 @@ class ExecutionStore:
             "target": average_fill_price + template.target_distance * direction,
         }
         if any(price <= 0 for price in prices.values()):
-            self._connection.execute(
-                "UPDATE pause_state SET reason = ? WHERE id = 1",
-                ("ATM fill price produces invalid bracket exit prices",),
-            )
+            self._set_pause("ATM fill price produces invalid bracket exit prices")
             return
         for leg, price in prices.items():
             row = self._connection.execute(
@@ -1035,6 +1562,7 @@ class ExecutionStore:
                 self._connection.execute(
                     "UPDATE metadata SET value = ? WHERE key = 'last_snapshot'", (str(snapshot.watermark),)
                 )
+                self._touch_evidence()
                 return SnapshotResult.APPLIED
         except Exception as exc:
             self.pause(f"snapshot rejected: {exc}")
@@ -1076,11 +1604,9 @@ class ExecutionStore:
                 if existing is not None:
                     if existing["payload_hash"] != digest:
                         raise ValueError("account observation identity was reused with different content")
+                    self._touch_evidence()
                     if status == "mismatch":
-                        self._connection.execute(
-                            "UPDATE pause_state SET reason = ? WHERE id = 1",
-                            ("account reconciliation: " + ", ".join(reasons),),
-                        )
+                        self._set_pause("account reconciliation: " + ", ".join(reasons))
                     return
                 self._connection.execute(
                     "INSERT INTO account_observations(account_alias, instrument, session_id, sequence, "
@@ -1099,11 +1625,9 @@ class ExecutionStore:
                         self._utc_text(received_time),
                     ),
                 )
+                self._touch_evidence()
                 if status == "mismatch":
-                    self._connection.execute(
-                        "UPDATE pause_state SET reason = ? WHERE id = 1",
-                        ("account reconciliation: " + ", ".join(reasons),),
-                    )
+                    self._set_pause("account reconciliation: " + ", ".join(reasons))
         except Exception as exc:
             self.pause(f"account observation rejected: {exc}")
             raise

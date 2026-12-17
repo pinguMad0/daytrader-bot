@@ -10,7 +10,7 @@ This integration exports account/order/execution/position snapshots and durable 
 - `src/daytrader/account_reconciliation.py` — account-first comparison and persistent mismatch pauses
 - `src/daytrader/execution_store.py` — transactional execution projections and separate account observations
 
-Use a dedicated simulation account and an exact futures expiry such as `MNQ DEC26`. Do not use a continuous symbol or a live account for experimental changes.
+Use a dedicated simulation account and an exact futures expiry such as `MNQ MAR27`. Do not use a continuous symbol or a live account for experimental changes.
 
 ## Install the AddOn
 
@@ -21,8 +21,8 @@ Use a dedicated simulation account and an exact futures expiry such as `MNQ DEC2
 5. Copy `DaytraderReconciliationAddOn.example.json` into your local NinjaTrader `bin/Custom/AddOns` directory as `DaytraderReconciliationAddOn.json`.
 6. Edit only that local copy:
    - `account`: exact dedicated simulation alias
-   - `instrument`: canonical project identity used by the listener and journals, such as `MNQ DEC26`
-   - `vendor_instrument`: NinjaTrader's exact native `Instrument.FullName`, such as `MNQ 12-26`; native orders, executions, and positions are filtered by this value, and it defaults to `instrument` when omitted
+   - `instrument`: canonical project identity used by the listener and journals, such as `MNQ MAR27`
+   - `vendor_instrument`: NinjaTrader's exact native `Instrument.FullName`, such as `MNQ 03-27`; native orders, executions, and positions are filtered by this value, and it defaults to `instrument` when omitted
    - `pipe_name`: `daytrader-reconcile`
    - `snapshot_milliseconds`: `1000`
 
@@ -66,9 +66,9 @@ A clean initial observation can release only the initial account-first pending g
 
 ## Orchestration and rearm boundary
 
-The continuous listener retries ordinary pipe EOF only; fatal validation, persistence, identity, gap, and unexpected failures terminate instead of entering blind reconnect loops. Restarting only Python retains the AddOn session and continuous poll sequence. AddOn reload creates a new session whose poll sequence restarts at 1 and requires a separate reviewed journal procedure. Production service supervision, freshness watchdog/backoff, and complete downtime history remain unimplemented.
+The continuous listener retries ordinary pipe EOF after bounded interruptible backoff; fatal validation, persistence, identity, gap, and unexpected failures terminate instead of entering blind reconnect loops. A cancellation-only watchdog enforces the native freshness deadline. Restarting only Python retains the AddOn session and continuous poll sequence. AddOn reload creates a new session whose poll sequence restarts at 1 and requires a separate reviewed journal procedure. Operating-system service supervision and complete downtime history remain unimplemented.
 
-Deliberate rearm remains design-only. Its reviewed contract requires a fresh native poll with an accepted high-water merge, clean full-account audit, flat position/no working orders, complete contiguous native history, no unresolved commands, exact single-use operator approval, and append-only gate history. A clean poll, new journal, reconnect, or run-epoch change is not rearm; never edit pause state manually.
+`--rearm` is an explicit one-shot workflow, not a routine recovery command. The first eligible new native poll prepares a candidate and requires exact interactive digest approval. Eligibility requires an accepted high-water merge, clean full-account audit, flat position/no working orders, complete contiguous native history, no unresolved commands, matching identities/config, and fresh connected evidence. The default expiry is 30 seconds; `--rearm-ttl-seconds` allows an explicit maximum of 300 seconds, with matching transport freshness and extra caution because no later evidence is processed while approval is pending. Wrong approval, disconnect, interruption, or later evidence aborts the candidate without clearing the pause. A clean poll, new journal, reconnect, run-epoch change, or recovered command receipt is not rearm; never edit pause state manually.
 
 ## Current limitations
 

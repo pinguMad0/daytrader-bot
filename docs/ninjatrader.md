@@ -41,7 +41,7 @@ The indicator has no plots and intentionally displays nothing on the chart.
 
 ## 3. Enable it on MNQ
 
-1. Open the chart for the actual current MNQ contract, such as **MNQ DEC26**, not a continuous-only analysis symbol.
+1. Open the chart for the actual current MNQ contract, such as **MNQ MAR27**, not a continuous-only analysis symbol.
 2. Right-click the chart and select **Indicators**.
 3. Add **DaytraderFeedExporter** and apply the default settings.
 4. Keep the chart open with the NinjaTrader connection active.

@@ -85,7 +85,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 Name = "DaytraderReconciliationAddOn";
                 Description = "Read-only NinjaTrader account snapshots for local reconciliation.";
                 AccountName = "";
-                InstrumentFullName = "MNQ DEC26";
+                InstrumentFullName = "MNQ MAR27";
                 PipeName = "daytrader-reconcile";
                 SnapshotMilliseconds = 1000;
                 ConfigFileName = "DaytraderReconciliationAddOn.json";

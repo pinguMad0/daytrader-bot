@@ -49,4 +49,12 @@ MNQ_DEC26 = FuturesContract(
     last_trade_time=datetime(2026, 12, 18, 9, 30, tzinfo=EASTERN),
 )
 
-CME_MNQ_CONTRACTS = ContractRegistry([MNQ_DEC26])
+# CME lists MAR 2027 as MNQH7. Equity-index termination is 09:30 ET on the third Friday.
+MNQ_MAR27 = FuturesContract(
+    root="MNQ",
+    full_name="MNQ MAR27",
+    cme_code="MNQH7",
+    last_trade_time=datetime(2027, 3, 19, 9, 30, tzinfo=EASTERN),
+)
+
+CME_MNQ_CONTRACTS = ContractRegistry([MNQ_DEC26, MNQ_MAR27])

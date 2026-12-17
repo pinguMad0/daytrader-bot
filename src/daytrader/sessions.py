@@ -133,6 +133,6 @@ THANKSGIVING_2026_EQUITY_OVERRIDES = (
 )
 
 CME_EQUITY_INDEX_CALENDAR = SessionCalendar(
-    version="cme-equity-index-2026-11-23",
+    version="cme-equity-index-2026-12-14",
     overrides=THANKSGIVING_2026_EQUITY_OVERRIDES,
 )

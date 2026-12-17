@@ -46,7 +46,7 @@ Stop the existing listener with **Ctrl+C**, then run:
 uv run python -m daytrader.ninjatrader --bracket examples/live_paper_bracket.json
 ```
 
-The startup line includes `paper_bracket` with the client order ID. Keep the NinjaTrader exporter running on MNQ DEC26.
+The startup line includes `paper_bracket` with the client order ID. Keep the NinjaTrader exporter running on MNQ MAR27.
 
 ## 3. Verify entry and exit behavior
 
@@ -110,7 +110,7 @@ The lock persists across restarts. These are startup controls; a running emergen
 
 ## Current metadata and calendar scope
 
-- Registered contract: **MNQ DEC26 / MNQZ6**
+- Registered contracts: **MNQ DEC26 / MNQZ6** and **MNQ MAR27 / MNQH7**
 - Last trade time: **2026-12-18 09:30 America/New_York**
 - Regular schedule: **Sunday–Friday, 18:00–17:00 ET**, with the weekday **17:00–18:00 ET** maintenance break
 - Evening sessions use the following calendar day's trade date

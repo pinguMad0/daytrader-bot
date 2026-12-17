@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import sys
 import threading
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -32,6 +35,21 @@ from daytrader.execution_store import ExecutionStore
 from daytrader.journal import JsonlJournal
 from daytrader.locking import SingleWriterLock
 from daytrader.models import Side
+from daytrader.ninjatrader_service import (
+    LifecycleState,
+    NativeSnapshotEvidence,
+    ReconciliationHealthPolicy,
+)
+from daytrader.operator_rearm import (
+    ACTIVE_ORDER_STATES,
+    UNCERTAIN_COMMAND_STATES,
+    OperatorRearmCandidate,
+    RearmEligibilityError,
+    RearmEvidence,
+    RearmRequest,
+    apply_operator_rearm,
+    prepare_operator_rearm,
+)
 
 try:
     import pywintypes
@@ -796,6 +814,7 @@ class NamedPipeSnapshotServer:
         event_cursor: int = 0,
         event_observer: Callable[[NativeEventEnvelope], bool | None] | None = None,
         native_observer: Callable[[RpcSnapshot, datetime], None] | None = None,
+        receive_started: Callable[[], None] | None = None,
     ) -> None:
         if run_epoch <= 0 or max_frame_bytes <= 0 or event_cursor < 0:
             raise ValueError("run_epoch, frame limit, and event cursor must be valid")
@@ -808,6 +827,7 @@ class NamedPipeSnapshotServer:
         self._observer = observer
         self._event_observer = event_observer
         self._native_observer = native_observer
+        self._receive_started = receive_started
         self._stream_id: str | None = None
         self._journal_directory = journal_directory
         self._cancel_event = threading.Event()
@@ -815,6 +835,7 @@ class NamedPipeSnapshotServer:
         self._ingestor: SnapshotIngestor | None = None
         self._reader: PipeJsonReader | None = None
         self._handle: object | None = None
+        self._last_is_new = False
 
     @property
     def pipe_path(self) -> str:
@@ -823,6 +844,14 @@ class NamedPipeSnapshotServer:
     @property
     def stream_id(self) -> str | None:
         return self._stream_id
+
+    @property
+    def poll_sequence(self) -> int:
+        return self._ingestor.last_sequence if self._ingestor is not None else 0
+
+    @property
+    def last_is_new(self) -> bool:
+        return self._last_is_new
 
     def __enter__(self) -> NamedPipeSnapshotServer:
         if win32pipe is None:
@@ -909,6 +938,8 @@ class NamedPipeSnapshotServer:
         if self._handle is None or self._ingestor is None or self._reader is None:
             raise RuntimeError("client has not completed handshake")
         payload = self._reader.read()
+        if self._receive_started is not None:
+            self._receive_started()
         if payload.get("type") in {"order_event", "execution_event"}:
             if self._stream_id is None or self._event_observer is None:
                 raise SnapshotValidationError("native event was not negotiated with an event observer")
@@ -932,6 +963,7 @@ class NamedPipeSnapshotServer:
             return event if applied is not False else None
 
         snapshot, is_new = self._ingestor.process_observed(payload, received_time)
+        self._last_is_new = is_new
         if self._stream_id is not None and snapshot.stream_id != self._stream_id:
             raise SnapshotValidationError("native snapshot stream does not match the negotiated stream")
         if snapshot.stream_id is None:
@@ -1113,6 +1145,85 @@ def _owned_native_snapshot(
     )
 
 
+def _rearm_config_hash(args: argparse.Namespace) -> str:
+    return payload_hash(
+        canonical_json(
+            {
+                "account_alias": args.account,
+                "instrument": args.instrument,
+                "pipe_name": args.pipe_name,
+                "run_epoch": args.run_epoch,
+                "protocol_version": PROTOCOL_VERSION,
+            }
+        )
+    )
+
+
+def _native_rearm_evidence(
+    store: ExecutionStore,
+    snapshot: RpcSnapshot,
+    result: SnapshotResult,
+    report: AccountReconciliationReport,
+    config_hash: str,
+    received_time: datetime,
+) -> RearmEvidence:
+    if snapshot.stream_id is None or snapshot.event_high_water is None:
+        raise RearmEligibilityError("legacy snapshots cannot prepare operator rearm")
+    observation = store._connection.execute(
+        "SELECT payload_hash FROM account_observations "
+        "WHERE account_alias = ? AND instrument = ? AND session_id = ? AND sequence = ?",
+        (
+            snapshot.snapshot.account_alias,
+            snapshot.snapshot.instrument,
+            snapshot.session,
+            snapshot.sequence,
+        ),
+    ).fetchone()
+    if observation is None:
+        raise RearmEligibilityError("clean account observation was not persisted")
+    owned_snapshot = store._connection.execute(
+        "SELECT payload_hash FROM snapshots WHERE watermark = ?",
+        (snapshot.event_high_water,),
+    ).fetchone()
+    if owned_snapshot is None:
+        raise RearmEligibilityError("owned native snapshot was not persisted")
+    working_orders = sum(order["state"] in ACTIVE_ORDER_STATES for order in snapshot.orders)
+    unresolved_commands = store._connection.execute(
+        "SELECT COUNT(*) AS count FROM commands WHERE state IN (?, ?)",
+        tuple(sorted(UNCERTAIN_COMMAND_STATES)),
+    ).fetchone()["count"]
+    account = snapshot.snapshot.account_alias
+    instrument = snapshot.snapshot.instrument
+    return RearmEvidence(
+        account_alias=account,
+        instrument=instrument,
+        stream_id=snapshot.stream_id,
+        session_id=snapshot.session,
+        run_epoch=snapshot.run_epoch,
+        config_hash=config_hash,
+        protocol_version=PROTOCOL_VERSION,
+        observation_sequence=snapshot.sequence,
+        observation_payload_hash=observation["payload_hash"],
+        observation_status=report.status.value,
+        observation_reasons=report.reasons,
+        observed_time=received_time,
+        snapshot_payload_hash=owned_snapshot["payload_hash"],
+        snapshot_result=result,
+        new_poll=True,
+        native_high_water=snapshot.event_high_water,
+        local_signed_position=store.get_position(account, instrument),
+        vendor_signed_position=snapshot.snapshot.signed_position,
+        local_average_price=store.get_position_average_price(account, instrument),
+        vendor_average_price=snapshot.average_price,
+        working_order_count=working_orders,
+        unresolved_command_count=unresolved_commands,
+        feeds_connected=snapshot.order_status == "Connected" and snapshot.price_status == "Connected",
+        simulation_reset=snapshot.simulation_reset,
+        position_average_ambiguous=snapshot.position_average_ambiguous,
+        contiguous_history=store.last_sequence() == snapshot.event_high_water,
+    )
+
+
 def _run(args: argparse.Namespace) -> None:
     received = 0
     execution_db = args.execution_db or args.journal_dir / "execution.db"
@@ -1122,6 +1233,19 @@ def _run(args: argparse.Namespace) -> None:
     native_results: list[SnapshotResult] = []
     event_dispositions: list[str] = []
     active_stream: list[str] = []
+    fresh_poll_sequences: set[int] = set()
+    pending_rearm: list[tuple[OperatorRearmCandidate, RearmEvidence]] = []
+    rearm_config_hash = _rearm_config_hash(args) if args.rearm else None
+    rearm_run_identity = uuid.uuid4().hex if args.rearm else None
+    health_policy = ReconciliationHealthPolicy(
+        event_cursor=execution_store.last_sequence(),
+        pause_reason=execution_store.pause_reason,
+        freshness_seconds=args.freshness_seconds,
+        initial_backoff_seconds=args.initial_backoff_seconds,
+        maximum_backoff_seconds=args.maximum_backoff_seconds,
+        monotonic=time.monotonic,
+    )
+    stop_event = threading.Event()
 
     def observe(snapshot: RpcSnapshot, received_time: datetime) -> None:
         observed_reports[:] = [reconciler.reconcile(snapshot, received_time)]
@@ -1132,19 +1256,130 @@ def _run(args: argparse.Namespace) -> None:
         execution_store.bind_native_stream(active_stream[0], args.account, args.instrument)
         applied, disposition = _apply_native_event(execution_store, envelope, args.account, args.instrument)
         event_dispositions[:] = [disposition]
+        if (
+            execution_store.last_sequence() == envelope.sequence
+            and health_policy.event_cursor < envelope.sequence
+        ):
+            if health_policy.state is LifecycleState.REPLAYING:
+                health_policy.record_replay_event(envelope.sequence)
+            elif health_policy.state is LifecycleState.OBSERVING:
+                health_policy.record_native_event(envelope.sequence)
         return applied
+
+    def update_native_health(
+        snapshot: RpcSnapshot,
+        result: SnapshotResult,
+        new_poll: bool,
+        current_observation: bool,
+    ) -> None:
+        if snapshot.event_high_water is None:
+            raise SnapshotValidationError("native snapshot requires an event high-water")
+        evidence = NativeSnapshotEvidence(
+            poll_sequence=snapshot.sequence,
+            result=result,
+            new_poll=new_poll,
+            exact_identities=True,
+            stable_stream=True,
+            contiguous_history=(
+                execution_store.last_sequence() == snapshot.event_high_water
+                and execution_store.last_snapshot() == snapshot.event_high_water
+            ),
+            current_observation=current_observation,
+            feeds_connected=(snapshot.order_status == "Connected" and snapshot.price_status == "Connected"),
+        )
+        if health_policy.state is LifecycleState.REPLAYING:
+            health_policy.begin_baseline()
+        if health_policy.state is LifecycleState.BASELINE_SYNC:
+            if new_poll:
+                health_policy.complete_baseline(evidence)
+                fresh_poll_sequences.add(snapshot.sequence)
+            return
+        if health_policy.state is LifecycleState.OBSERVING and health_policy.record_snapshot(evidence):
+            fresh_poll_sequences.add(snapshot.sequence)
 
     def observe_native(snapshot: RpcSnapshot, received_time: datetime) -> None:
         if snapshot.stream_id is None:
             raise SnapshotValidationError("native snapshot requires a stream identity")
+        new_poll = server.last_is_new
         execution_store.bind_native_stream(snapshot.stream_id, args.account, args.instrument)
         owned_snapshot = _owned_native_snapshot(execution_store, snapshot, args.account, args.instrument)
         result = execution_store.apply_snapshot(owned_snapshot)
         native_results[:] = [result]
         if result is SnapshotResult.STALE:
             observed_reports.clear()
+            update_native_health(snapshot, result, new_poll, False)
+            if args.rearm and new_poll:
+                raise RearmEligibilityError("stale native snapshot cannot prepare operator rearm")
             return
-        observed_reports[:] = [reconciler.reconcile(snapshot, received_time)]
+        report = reconciler.reconcile(snapshot, received_time)
+        observed_reports[:] = [report]
+        update_native_health(snapshot, result, new_poll, True)
+        if args.rearm and new_poll:
+            if execution_store.pause_reason is None:
+                raise RearmEligibilityError("operator rearm requires an active execution pause")
+            assert rearm_config_hash is not None and rearm_run_identity is not None
+            evidence = _native_rearm_evidence(
+                execution_store,
+                snapshot,
+                result,
+                report,
+                rearm_config_hash,
+                received_time,
+            )
+            rearm_request = RearmRequest(
+                account_alias=args.account,
+                instrument=args.instrument,
+                stream_id=snapshot.stream_id,
+                session_id=snapshot.session,
+                run_epoch=snapshot.run_epoch,
+                config_hash=rearm_config_hash,
+                protocol_version=PROTOCOL_VERSION,
+                run_identity=rearm_run_identity,
+                pause_reason=execution_store.pause_reason,
+                requested_time=received_time,
+                ttl_seconds=args.rearm_ttl_seconds,
+            )
+            candidate = prepare_operator_rearm(execution_store, rearm_request, evidence)
+            pending_rearm[:] = [(candidate, evidence)]
+
+    def handle_disconnect(stage: str, exc: EOFError) -> bool:
+        reconciler.block_disconnect()
+        execution_store.abort_operator_rearm_candidates(f"{stage} disconnect")
+        if args.rearm:
+            raise exc
+        health_policy.transport_disconnected(str(exc))
+        print(
+            canonical_json(
+                {
+                    "status": "disconnected",
+                    "stage": stage,
+                    "detail": str(exc),
+                }
+            ),
+            flush=True,
+        )
+        return health_policy.reconnect_after_eof(stop_event.wait)
+
+    def start_native_watchdog(
+        server: NamedPipeSnapshotServer,
+        *,
+        require_fresh_poll: bool,
+    ) -> tuple[list[float], threading.Event, threading.Event, threading.Thread]:
+        deadline = [time.monotonic() + args.freshness_seconds if require_fresh_poll else float("inf")]
+        stale = threading.Event()
+        stopped = threading.Event()
+
+        def watch() -> None:
+            interval = min(0.1, args.freshness_seconds / 4)
+            while not stopped.wait(interval):
+                if time.monotonic() >= deadline[0]:
+                    stale.set()
+                    server.close()
+                    return
+
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        return deadline, stale, stopped, thread
 
     try:
         while args.count == 0 or received < args.count:
@@ -1159,24 +1394,41 @@ def _run(args: argparse.Namespace) -> None:
                 event_observer=observe_event,
                 native_observer=observe_native,
             ) as server:
+                if health_policy.state is not LifecycleState.WAITING:
+                    health_policy.wait_for_connection()
                 print(canonical_json({"status": "waiting", "pipe": server.pipe_path}), flush=True)
                 try:
+                    health_policy.begin_handshake()
                     session = server.accept()
                     active_stream[:] = [server.stream_id] if server.stream_id is not None else []
                 except EOFError as exc:
-                    reconciler.block_disconnect()
-                    print(
-                        canonical_json(
-                            {
-                                "status": "disconnected",
-                                "stage": "handshake",
-                                "detail": str(exc),
-                            }
-                        ),
-                        flush=True,
-                    )
-                    continue
+                    if handle_disconnect("handshake", exc):
+                        continue
+                    return
                 print(canonical_json({"status": "handshake", "session": session}), flush=True)
+                recovered_baseline = (
+                    server.poll_sequence > 0
+                    and execution_store.last_snapshot() >= 0
+                    and execution_store.last_snapshot() == execution_store.last_sequence()
+                )
+                if server.stream_id is not None:
+                    health_policy.recover_native_session(
+                        server.poll_sequence,
+                        baseline_established=recovered_baseline,
+                    )
+                deadline, stale, watchdog_stopped, watchdog = (
+                    start_native_watchdog(
+                        server,
+                        require_fresh_poll=recovered_baseline,
+                    )
+                    if server.stream_id is not None
+                    else (
+                        [float("inf")],
+                        threading.Event(),
+                        threading.Event(),
+                        None,
+                    )
+                )
                 try:
                     while args.count == 0 or received < args.count:
                         received_time = datetime.now(UTC)
@@ -1198,6 +1450,8 @@ def _run(args: argparse.Namespace) -> None:
                             )
                             continue
                         snapshot = result
+                        if snapshot.sequence in fresh_poll_sequences:
+                            deadline[0] = time.monotonic() + args.freshness_seconds
                         received += 1
                         report = observed_reports[0] if observed_reports else None
                         output = {
@@ -1218,26 +1472,81 @@ def _run(args: argparse.Namespace) -> None:
                             output["stream_id"] = snapshot.stream_id
                             output["event_high_water"] = snapshot.event_high_water
                             output["native_snapshot_result"] = native_results[0].value
+                            output["lifecycle_state"] = health_policy.state.value
+                            output["account_view_fresh"] = health_policy.account_view_fresh
                         print(canonical_json(output), flush=True)
+                        if pending_rearm:
+                            candidate, evidence = pending_rearm[0]
+                            print(
+                                canonical_json(
+                                    {
+                                        "status": "rearm_prepared",
+                                        "candidate_digest": candidate.digest,
+                                    }
+                                ),
+                                flush=True,
+                            )
+                            print(
+                                "Type the exact rearm candidate digest to apply: ",
+                                end="",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            approval = sys.stdin.readline().strip()
+                            if stale.is_set():
+                                execution_store.abort_operator_rearm_candidates(
+                                    "native transport expired during rearm approval"
+                                )
+                                raise RearmEligibilityError("native transport expired during rearm approval")
+                            if approval != candidate.digest:
+                                execution_store.abort_operator_rearm_candidates(
+                                    "operator approval did not match candidate digest"
+                                )
+                                raise RearmEligibilityError(
+                                    "operator approval did not match candidate digest"
+                                )
+                            apply_operator_rearm(
+                                execution_store,
+                                candidate,
+                                evidence,
+                                datetime.now(UTC),
+                            )
+                            print(
+                                canonical_json(
+                                    {
+                                        "status": "rearmed",
+                                        "candidate_digest": candidate.digest,
+                                    }
+                                ),
+                                flush=True,
+                            )
+                            return
                 except EOFError as exc:
-                    reconciler.block_disconnect()
-                    print(
-                        canonical_json(
-                            {
-                                "status": "disconnected",
-                                "stage": "snapshot",
-                                "detail": str(exc),
-                            }
-                        ),
-                        flush=True,
+                    disconnect_error = (
+                        EOFError("current native snapshot deadline expired") if stale.is_set() else exc
                     )
+                    if handle_disconnect("snapshot", disconnect_error):
+                        continue
+                    return
+                finally:
+                    watchdog_stopped.set()
+                    if watchdog is not None:
+                        watchdog.join(timeout=2)
     except KeyboardInterrupt:
+        stop_event.set()
+        health_policy.request_stop()
         reconciler.block_disconnect()
+        health_policy.complete_stop()
     except Exception:
+        health_policy.fail("terminal RPC validation or persistence failure")
         with contextlib.suppress(Exception):
             reconciler.block_protocol_failure()
         raise
     finally:
+        stop_event.set()
+        if args.rearm:
+            with contextlib.suppress(Exception):
+                execution_store.abort_operator_rearm_candidates("rearm workflow terminated")
         execution_store.close()
 
 
@@ -1246,15 +1555,32 @@ def main() -> None:
         description="Read-only NinjaTrader account snapshots over a Windows named pipe."
     )
     parser.add_argument("--account", required=True, help="exact simulation account alias")
-    parser.add_argument("--instrument", default="MNQ DEC26")
+    parser.add_argument("--instrument", default="MNQ MAR27")
     parser.add_argument("--pipe-name", default=DEFAULT_PIPE_NAME)
     parser.add_argument("--journal-dir", type=Path, default=Path("runtime/reconciliation"))
     parser.add_argument("--execution-db", type=Path)
     parser.add_argument("--run-epoch", type=int, default=1)
     parser.add_argument("--count", type=int, default=1, help="snapshots to receive; 0 means run until Ctrl+C")
+    parser.add_argument("--freshness-seconds", type=float, default=5.0)
+    parser.add_argument("--initial-backoff-seconds", type=float, default=0.25)
+    parser.add_argument("--maximum-backoff-seconds", type=float, default=2.0)
+    parser.add_argument("--rearm-ttl-seconds", type=int, default=30)
+    parser.add_argument(
+        "--rearm",
+        action="store_true",
+        help="prepare one eligible native rearm candidate and require exact interactive digest approval",
+    )
     args = parser.parse_args()
     if args.run_epoch <= 0 or args.count < 0:
         parser.error("--run-epoch must be positive and --count cannot be negative")
+    if (
+        args.freshness_seconds <= 0
+        or args.initial_backoff_seconds <= 0
+        or args.maximum_backoff_seconds < args.initial_backoff_seconds
+    ):
+        parser.error("freshness/backoff intervals must be positive and maximum must cover initial backoff")
+    if not 1 <= args.rearm_ttl_seconds <= 300:
+        parser.error("--rearm-ttl-seconds must be between 1 and 300")
     execution_db = (args.execution_db or args.journal_dir / "execution.db").resolve()
     if execution_db.parent != args.journal_dir.resolve():
         parser.error("--execution-db must be directly inside --journal-dir")
