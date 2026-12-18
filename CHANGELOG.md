@@ -4,6 +4,8 @@ Notable public changes are recorded here. During `0.x` pre-alpha development, in
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-17
+
 ### Added
 
 - Add streaming MNQ market-by-order Parquet ingestion with strict schema/tick validation, Decimal normalization, queue-aware order-book reconstruction, and bounded replay. Raw and generated datasets remain private.

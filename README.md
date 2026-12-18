@@ -7,7 +7,7 @@
 Event-driven infrastructure for MNQ (Micro E-mini Nasdaq-100 futures) research, deterministic replay, local paper execution, and read-only NinjaTrader reconciliation.
 
 > [!WARNING]
-> **Development status: v0.1.3 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, trained neural network, production-enabled order adapter, or live-order support. Earlier runtime verification orders were manual; one separately approved quantity-one NinjaTrader simulation command has now completed an entry, protected target exit, OCO cancellation, and exact replay. All command switches are disabled again.
+> **Development status: v0.1.4 — early pre-alpha / work in progress.** This is incomplete research and execution infrastructure, not a finished trading bot. Features and APIs are unstable and may change substantially. There is no production-readiness claim, stable interface, trading strategy, trained neural network, production-enabled order adapter, or live-order support. Earlier runtime verification orders were manual; one separately approved quantity-one NinjaTrader simulation command has now completed an entry, protected target exit, OCO cancellation, and exact replay. All command switches are disabled again.
 
 Market-data and reconciliation integrations are read-only. Command routing is opt-in and limited to separately approved simulation fixtures. Synthetic fixtures and local paper execution are test infrastructure, not evidence of a profitable edge.
 
